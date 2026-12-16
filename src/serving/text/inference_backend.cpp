@@ -413,6 +413,8 @@ struct InferenceBackend::Impl {
           .reasoning_close = ResolveSingleControlToken(runner, reasoning.close),
           .tool_open = ResolveSingleControlToken(
               runner, tokenization::QwenToolSyntax::kCallOpen),
+          .tool_close = ResolveSingleControlToken(
+              runner, tokenization::QwenToolSyntax::kCallClose),
       };
     }
 

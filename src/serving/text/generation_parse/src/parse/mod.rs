@@ -121,6 +121,9 @@ pub fn parse_with_controls(
             if config.reasoning.repeats {
                 later_thoughts(&mut parsed, config)?;
             }
+            if !partial {
+                plain::recover_tool_close_calls(raw, &mut parsed, config, controls, host)?;
+            }
             Ok(parsed)
         }
         Mode::Structured | Mode::ToolOnly => {
@@ -139,6 +142,9 @@ pub fn parse_with_controls(
             // A response format is one value; only tool turns hold blocks.
             if config.mode == Mode::ToolOnly && config.reasoning.repeats {
                 later_thoughts(&mut parsed, config)?;
+            }
+            if !partial {
+                plain::recover_tool_close_calls(raw, &mut parsed, config, controls, host)?;
             }
             Ok(parsed)
         }

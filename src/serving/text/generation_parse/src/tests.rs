@@ -1189,3 +1189,66 @@ fn strict_tool_open_ignores_literal_marker_and_unclosed_backtick() {
     assert_eq!(parsed.calls[0].name, "weather");
 }
 
+#[test]
+fn bpe_merged_tool_open_recovers_when_closed_by_tool_close_control() {
+    use crate::config::{ControlKind, ControlSpan};
+    use crate::parse::parse_with_controls;
+    use crate::quote::QuoteTracker;
+
+    let mut cfg = config(Initial::Reasoning, ToolChoice::Auto, false);
+    cfg.reasoning.strict_close = true;
+    cfg.markup.strict_tool_open = true;
+
+    // Inside reasoning (like L49/L51): `<tool_call>` opener was BPE-merged with
+    // a preceding backtick (`ControlKind::None`), but the model emitted the
+    // real `</tool_call>` control token (`ControlKind::ToolClose`).
+    let pieces: &[(&[u8], ControlKind)] = &[
+        (b"Checking `</think>` and `<", ControlKind::None),
+        (b"tool_call>", ControlKind::None),
+        (br#"{"name":"weather","arguments":{"city":"Paris"}}"#, ControlKind::None),
+        (b"</tool_call>", ControlKind::ToolClose),
+    ];
+    let (streamed, error) = run_controls(&cfg, pieces, false);
+    assert_eq!(error, None);
+    assert!(streamed.contains(&r#"final call 0 weather {"city":"Paris"}"#.to_string()));
+    assert!(streamed.contains(&r#"final reasoning "Checking `</think>` and `""#.to_string()));
+
+    let mut raw = Vec::new();
+    let mut controls = Vec::new();
+    for &(bytes, kind) in pieces {
+        let begin = raw.len();
+        raw.extend_from_slice(bytes);
+        if kind != ControlKind::None {
+            controls.push(ControlSpan { begin, size: bytes.len(), kind });
+        }
+    }
+    let parsed = parse_with_controls(
+        &raw,
+        &cfg,
+        &controls,
+        false,
+        false,
+        false,
+        &mut QuoteTracker::default(),
+        &mut Stub,
+    )
+    .unwrap();
+    assert_eq!(parsed.reasoning, b"Checking `</think>` and `");
+    assert_eq!(parsed.text, b"");
+    assert_eq!(parsed.calls.len(), 1);
+    assert_eq!(parsed.calls[0].name, "weather");
+
+    // Without `ControlKind::ToolClose`, the same subword text stays reasoning.
+    let no_close = parse_with_controls(
+        &raw,
+        &cfg,
+        &[],
+        false,
+        false,
+        false,
+        &mut QuoteTracker::default(),
+        &mut Stub,
+    )
+    .unwrap();
+    assert!(no_close.calls.is_empty());
+}

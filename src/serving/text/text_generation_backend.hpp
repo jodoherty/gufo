@@ -332,6 +332,7 @@ public:
       std::optional<tokenization::TokenId> reasoning_open;
       std::optional<tokenization::TokenId> reasoning_close;
       std::optional<tokenization::TokenId> tool_open;
+      std::optional<tokenization::TokenId> tool_close;
     };
     [[nodiscard]] virtual ControlTokens ControlTokenIds() const { return {}; }
   };

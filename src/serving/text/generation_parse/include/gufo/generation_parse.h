@@ -159,6 +159,7 @@ typedef enum GufoGenerationControl {
   GUFO_GENERATION_CONTROL_REASONING_OPEN = 1,
   GUFO_GENERATION_CONTROL_REASONING_CLOSE = 2,
   GUFO_GENERATION_CONTROL_TOOL_OPEN = 3,
+  GUFO_GENERATION_CONTROL_TOOL_CLOSE = 4,
 } GufoGenerationControl;
 
 /* A control token span [begin, begin + size) in the raw decoded bytes. */

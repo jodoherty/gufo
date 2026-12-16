@@ -61,6 +61,89 @@ pub(crate) fn strip_duplicate_reasoning_close(
     Ok(())
 }
 
+/// Recovers a Qwen tool call whose `<tool_call>` opener was BPE-merged with a
+/// preceding character (e.g. `` `<tool_call> `` tokenized as `` ` `` + `<` +
+/// `tool` + `_call` + `>`) when the model still emitted the real
+/// `ControlKind::ToolClose` (`</tool_call>`) control token to end the call.
+pub(crate) fn recover_tool_close_calls(
+    raw: &[u8],
+    parsed: &mut Parsed,
+    config: &Config,
+    controls: &[ControlSpan],
+    host: &mut dyn Host,
+) -> Result<(), Error> {
+    use crate::text::find;
+    if !parsed.calls.is_empty()
+        || !config.markup.strict_tool_open
+        || !config.markup.qwen_calls
+        || !config.recognize_tools()
+        || config.markup.qwen_open.is_empty()
+    {
+        return Ok(());
+    }
+    let has_tool_close = controls.iter().any(|span| span.kind == ControlKind::ToolClose);
+    if !has_tool_close {
+        return Ok(());
+    }
+    let open = &config.markup.qwen_open;
+    // Locate the first `<tool_call>` in `raw` that parses into at least one
+    // complete declared call whose end lands on a `ControlKind::ToolClose`
+    // control token.
+    let mut cursor = 0;
+    while cursor < raw.len() {
+        let opener = find(raw, open, cursor);
+        if opener == NPOS {
+            break;
+        }
+        let mut calls = Vec::new();
+        let mut spans = Vec::new();
+        qwen::parse_calls(
+            &raw[opener..],
+            opener,
+            open,
+            &config.tools,
+            &mut calls,
+            Some(&mut spans),
+            false,
+            false,
+            false,
+            controls,
+            host,
+        )?;
+        calls.retain(|call| config.tools.iter().any(|tool| tool.name == call.name));
+        let ends_at_control_close = !calls.is_empty()
+            && spans.iter().any(|&(_begin, end)| {
+                let abs_end = opener + end;
+                controls
+                    .iter()
+                    .any(|c| c.kind == ControlKind::ToolClose && c.begin + c.size == abs_end)
+            });
+        if ends_at_control_close {
+            // Trim the call markup out of `parsed.text` or `parsed.reasoning`.
+            if !parsed.text.is_empty() {
+                if let Some(rel) = find(&parsed.text, open, 0).checked_sub(0)
+                    && rel != NPOS
+                {
+                    let old_spans = std::mem::take(&mut parsed.spans);
+                    append_spans(&mut parsed.spans, &old_spans, 0, rel);
+                    parsed.text.truncate(rel);
+                }
+            } else if !parsed.reasoning.is_empty() {
+                let rel = find(&parsed.reasoning, open, 0);
+                if rel != NPOS {
+                    let trimmed = trim(&parsed.reasoning[..rel]).to_vec();
+                    parsed.reasoning = trimmed;
+                }
+            }
+            parsed.calls = calls;
+            parsed.hide_tool_markup = true;
+            return Ok(());
+        }
+        cursor = opener + open.len();
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn parse(
     raw: &[u8],

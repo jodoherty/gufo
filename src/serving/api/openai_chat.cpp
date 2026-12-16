@@ -383,6 +383,8 @@ GenerationControl ClassifyControlToken(
     return GenerationControl::kReasoningClose;
   if (controls.tool_open && *token_id == *controls.tool_open)
     return GenerationControl::kToolOpen;
+  if (controls.tool_close && *token_id == *controls.tool_close)
+    return GenerationControl::kToolClose;
   return GenerationControl::kNone;
 }
 
