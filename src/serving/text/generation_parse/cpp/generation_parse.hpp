@@ -50,6 +50,7 @@ enum class GenerationControl : std::uint32_t {
   kReasoningOpen = 1,
   kReasoningClose = 2,
   kToolOpen = 3,
+  kToolClose = 4,
 };
 
 /// A control token's byte range `[begin, begin + size)` in raw decoded text.

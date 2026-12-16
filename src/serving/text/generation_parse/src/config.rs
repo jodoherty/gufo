@@ -11,6 +11,7 @@ pub enum ControlKind {
     ReasoningOpen,
     ReasoningClose,
     ToolOpen,
+    ToolClose,
 }
 
 /// A single control token's byte range `[begin, begin + size)` in the raw

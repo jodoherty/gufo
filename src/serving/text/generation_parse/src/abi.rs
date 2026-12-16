@@ -149,6 +149,7 @@ fn decode_control(kind: u32) -> Result<ControlKind, Error> {
         1 => Ok(ControlKind::ReasoningOpen),
         2 => Ok(ControlKind::ReasoningClose),
         3 => Ok(ControlKind::ToolOpen),
+        4 => Ok(ControlKind::ToolClose),
         _ => Err(Error::Internal),
     }
 }
