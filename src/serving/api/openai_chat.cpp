@@ -372,12 +372,47 @@ GenerationMarkup RequestMarkup(
   return markup;
 }
 
+GenerationControl ClassifyControlToken(
+    std::optional<std::uint32_t> token_id,
+    const TextGenerationBackend::GenerationRequest::ControlTokens& controls) {
+  if (!token_id.has_value())
+    return GenerationControl::kNone;
+  if (controls.reasoning_open && *token_id == *controls.reasoning_open)
+    return GenerationControl::kReasoningOpen;
+  if (controls.reasoning_close && *token_id == *controls.reasoning_close)
+    return GenerationControl::kReasoningClose;
+  if (controls.tool_open && *token_id == *controls.tool_open)
+    return GenerationControl::kToolOpen;
+  return GenerationControl::kNone;
+}
+
+std::vector<GenerationControlSpan> BuildControlSpans(
+    const TextGenerationBackend::Result& result,
+    const TextGenerationBackend::GenerationRequest::ControlTokens& controls) {
+  std::vector<GenerationControlSpan> spans;
+  if (result.piece_ends.size() != result.tokens.size())
+    return spans;
+  std::size_t begin = 0;
+  for (std::size_t i = 0; i < result.tokens.size(); ++i) {
+    const std::size_t end = result.piece_ends[i];
+    if (end > begin && end <= result.text.size()) {
+      const auto kind = ClassifyControlToken(result.tokens[i], controls);
+      if (kind != GenerationControl::kNone)
+        spans.push_back({.begin = begin, .size = end - begin, .kind = kind});
+    }
+    begin = end;
+  }
+  return spans;
+}
+
 // The request fields the generation parser reads.
-GenerationSetup ParseSetup(const ChatRequest& chat,
-                           TextGenerationBackend::InitialOutputState initial,
-                           ext::ReasoningMarkup reasoning,
-                           const GenerationMarkup& markup,
-                           bool track_spans = false, bool buffered = false) {
+GenerationSetup ParseSetup(
+    const ChatRequest& chat, TextGenerationBackend::InitialOutputState initial,
+    ext::ReasoningMarkup reasoning, const GenerationMarkup& markup,
+    const TextGenerationBackend::GenerationRequest::ControlTokens& controls =
+        {},
+    bool strict_controls = false, bool track_spans = false,
+    bool buffered = false) {
   return {
       .initial = initial,
       .reasoning = std::move(reasoning),
@@ -388,6 +423,12 @@ GenerationSetup ParseSetup(const ChatRequest& chat,
       .tools = chat.tools,
       .track_spans = track_spans,
       .buffered = buffered,
+      .strict_reasoning_open =
+          strict_controls && controls.reasoning_open.has_value(),
+      .strict_reasoning_close =
+          strict_controls && controls.reasoning_close.has_value(),
+      .strict_tool_open = strict_controls && markup.qwen_calls &&
+                          controls.tool_open.has_value(),
   };
 }
 
@@ -521,11 +562,19 @@ HttpResponse NonStreamingResponse(
     TextGenerationBackend::InitialOutputState initial_output_state) {
   (void)backend;
   const auto result = generation->Wait();
+  const auto controls = generation->ControlTokenIds();
+  const bool strict_controls = request.chat.stop_sequences.empty() &&
+                               result.piece_ends.size() == result.tokens.size();
+  const auto control_spans = strict_controls
+                                 ? BuildControlSpans(result, controls)
+                                 : std::vector<GenerationControlSpan>{};
   const auto generated = ParseGeneratedText(
       ParseSetup(request.chat, initial_output_state,
-                 generation->ReasoningDelimiters(), RequestMarkup(*generation)),
+                 generation->ReasoningDelimiters(), RequestMarkup(*generation),
+                 controls, strict_controls),
       result.text,
-      result.finish_reason == TextGenerationBackend::FinishReason::kStop);
+      result.finish_reason == TextGenerationBackend::FinishReason::kStop,
+      control_spans);
 
   const std::string id = RandomId("chatcmpl-");
   std::vector<std::string> call_ids;
@@ -585,6 +634,8 @@ HttpResponse StreamingResponse(
   const std::string model = request.model;
   const auto markup = RequestMarkup(*generation);
   const auto reasoning = generation->ReasoningDelimiters();
+  const auto controls = generation->ControlTokenIds();
+  const bool strict_controls = request.chat.stop_sequences.empty();
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   return {
       .status = 200,
@@ -598,7 +649,7 @@ HttpResponse StreamingResponse(
           },
       .streaming_body =
           [request, generation = std::move(generation), id, created, model,
-           initial_output_state, reasoning, markup,
+           initial_output_state, reasoning, markup, controls, strict_controls,
            stream_log](const HttpResponse::BodyWriter& writer) {
             std::unique_ptr<GufoChatStream, void (*)(GufoChatStream*)> stream(
                 gufo_chat_stream_new(CBytes(id), created, CBytes(model)),
@@ -628,8 +679,9 @@ HttpResponse StreamingResponse(
               generation->Cancel();
               return;
             }
-            GenerationStream parser(ParseSetup(
-                request.chat, initial_output_state, reasoning, markup));
+            GenerationStream parser(
+                ParseSetup(request.chat, initial_output_state, reasoning,
+                           markup, controls, strict_controls));
             std::size_t final_calls = 0;
             auto* wctx = const_cast<HttpResponse::BodyWriter*>(&writer);
             const auto on_event = [&](const GenerationEvent& event) {
@@ -697,7 +749,11 @@ HttpResponse StreamingResponse(
                                        *request.sampling.logprobs)
                               .dump();
                     }
-                    if (!begin() || !parser.Feed(piece.text, on_event))
+                    const auto control =
+                        strict_controls
+                            ? ClassifyControlToken(piece.token_id, controls)
+                            : GenerationControl::kNone;
+                    if (!begin() || !parser.Feed(piece.text, on_event, control))
                       return false;
                     if (!pending_logprobs.empty()) {
                       const auto lp = take_logprobs();
@@ -869,10 +925,12 @@ HttpResponse CreateCompatibilityResponse(
                                        request.is_cancelled, stream || observe);
   const auto markup = RequestMarkup(*generation);
   const auto reasoning = generation->ReasoningDelimiters();
+  const auto controls = generation->ControlTokenIds();
+  const bool strict_controls = chat.stop_sequences.empty();
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   auto timing = std::make_shared<std::string>();
   const auto run =
-      [generation, initial, reasoning, chat, markup,
+      [generation, initial, reasoning, chat, markup, controls, strict_controls,
        model = requested_model.empty() ? backend.model_id()
                                        : std::string(requested_model),
        stream_log, observe, count = sampling.logprobs,
@@ -895,8 +953,10 @@ HttpResponse CreateCompatibilityResponse(
       return {};
     // A buffered response reads the whole text at the end, so only the
     // final parse produces its calls.
-    GenerationStream parser(ParseSetup(chat, initial, reasoning, markup,
-                                       observe, !writer && !observe));
+    const bool streaming_pieces = static_cast<bool>(writer) || observe;
+    GenerationStream parser(ParseSetup(
+        chat, initial, reasoning, markup, controls,
+        streaming_pieces && strict_controls, observe, !streaming_pieces));
     const auto on_event = [&](const GenerationEvent& event) {
       using Kind = GenerationEvent::Kind;
       bool connected = true;
@@ -939,7 +999,12 @@ HttpResponse CreateCompatibilityResponse(
                     [&](const TokenPiece& piece) {
                       if (probabilities)
                         probabilities->Push(piece);
-                      return begin() && parser.Feed(piece.text, on_event);
+                      const auto control =
+                          strict_controls
+                              ? ClassifyControlToken(piece.token_id, controls)
+                              : GenerationControl::kNone;
+                      return begin() &&
+                             parser.Feed(piece.text, on_event, control);
                     },
                     on_progress, begin)
               : generation->Wait();

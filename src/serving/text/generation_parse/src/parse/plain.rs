@@ -2,19 +2,72 @@
 //! then content with calls of the request's dialect.
 
 use super::{Parsed, append_spans, copy, rebase, set_text};
-use crate::config::{Config, Error, Host, Initial, ToolChoice, Unsatisfied};
+use crate::config::{
+    Config, ControlKind, ControlSpan, Error, Host, Initial, ToolChoice, Unsatisfied, find_marker,
+    has_control_at,
+};
 use crate::framing::content_before;
-use crate::markers::{earliest, held_prefix};
+use crate::markers::{earliest_with_controls, held_prefix_with_controls};
 use crate::markup::{dialect, qwen};
 use crate::quote::QuoteTracker;
 use crate::reasoning::{LEADING, after_separator};
-use crate::text::{NPOS, find, find_first_not_of, offset_in, substr, trim};
+use crate::text::{NPOS, find_first_not_of, offset_in, substr, trim};
+
+/// Strips duplicate `ControlKind::ReasoningClose` control tokens from
+/// `parsed.text` when `strict_close` is active, preserving `parsed.spans`.
+pub(crate) fn strip_duplicate_reasoning_close(
+    parsed: &mut Parsed,
+    text_base_offset: usize,
+    close: &[u8],
+    controls: &[ControlSpan],
+) -> Result<(), Error> {
+    if close.is_empty() || parsed.text.is_empty() || controls.is_empty() {
+        return Ok(());
+    }
+    let abs_end = text_base_offset + parsed.text.len();
+    let idx = controls.partition_point(|span| span.begin < text_base_offset);
+    let has_dup = controls[idx..].iter().take_while(|span| span.begin < abs_end).any(|span| {
+        span.kind == ControlKind::ReasoningClose
+            && parsed.text[span.begin - text_base_offset..].starts_with(close)
+    });
+    if !has_dup {
+        return Ok(());
+    }
+    let full = std::mem::take(&mut parsed.text);
+    let old_spans = std::mem::take(&mut parsed.spans);
+    let mut out = Vec::new();
+    out.try_reserve(full.len())?;
+    let mut cursor = 0;
+    for span in &controls[idx..] {
+        if span.begin >= abs_end {
+            break;
+        }
+        if span.kind == ControlKind::ReasoningClose {
+            let rel = span.begin - text_base_offset;
+            if rel >= cursor && full[rel..].starts_with(close) {
+                if rel > cursor {
+                    out.extend_from_slice(&full[cursor..rel]);
+                    append_spans(&mut parsed.spans, &old_spans, cursor, rel - cursor);
+                }
+                cursor = rel + close.len();
+            }
+        }
+    }
+    if cursor < full.len() {
+        out.extend_from_slice(&full[cursor..]);
+        append_spans(&mut parsed.spans, &old_spans, cursor, full.len() - cursor);
+    }
+    parsed.text = out;
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn parse(
     raw: &[u8],
+    base_offset: usize,
     initial: Initial,
     config: &Config,
+    controls: &[ControlSpan],
     enforce_required: bool,
     quotes: &mut QuoteTracker,
     partial: bool,
@@ -30,24 +83,54 @@ pub fn parse(
     let tools = &config.tools;
     let choice = config.choice;
     let required = choice == ToolChoice::Required;
+    let strict_tool = markup.strict_tool_open;
+    let qwen_open = &markup.qwen_open;
     quotes.reset(raw, 0);
     let mut parsed = Parsed::default();
     let mut content = raw;
+    let mut text_base_offset = base_offset;
     let mut reasoning_call_context: &[u8] = &[];
+    let mut reasoning_call_base: usize = base_offset;
     let mut unfinished_reasoning_quote = false;
     let recognize = config.recognize_tools();
-    let tool_marker = |text: &[u8], quotes: &mut QuoteTracker| {
+    let tool_marker = |text: &[u8], text_base: usize, quotes: &mut QuoteTracker| {
         quotes.reset(text, 0);
-        if recognize { earliest(text, markers, quotes, 0) } else { NPOS }
+        if recognize {
+            earliest_with_controls(
+                text,
+                text_base,
+                markers,
+                quotes,
+                0,
+                strict_tool,
+                qwen_open,
+                controls,
+            )
+        } else {
+            NPOS
+        }
     };
 
     match initial {
         Initial::Reasoning => {
-            if content.starts_with(&reasoning.open) {
+            if !reasoning.open.is_empty()
+                && content.starts_with(&reasoning.open)
+                && (!reasoning.strict_open
+                    || has_control_at(controls, base_offset, ControlKind::ReasoningOpen))
+            {
                 content = &content[reasoning.open.len()..];
             }
-            let mut think_end = find(content, &reasoning.close, 0);
-            let marker = tool_marker(content, quotes);
+            let content_base = base_offset + offset_in(raw, content);
+            let mut think_end = find_marker(
+                content,
+                content_base,
+                0,
+                &reasoning.close,
+                reasoning.strict_close,
+                ControlKind::ReasoningClose,
+                controls,
+            );
+            let marker = tool_marker(content, content_base, quotes);
             if marker < think_end {
                 think_end = NPOS;
             }
@@ -60,12 +143,20 @@ pub fn parse(
                     return Ok(parsed);
                 }
                 reasoning_call_context = content;
-                unfinished_reasoning_quote = quotes.unclosed_at(marker);
+                reasoning_call_base = content_base;
+                let marker_is_control = strict_tool
+                    && !qwen_open.is_empty()
+                    && content[marker..].starts_with(qwen_open)
+                    && has_control_at(controls, content_base + marker, ControlKind::ToolOpen);
+                unfinished_reasoning_quote = !marker_is_control && quotes.unclosed_at(marker);
+                text_base_offset = content_base + marker;
                 set_text(&mut parsed, &content[marker..], raw, track)?;
             } else {
                 parsed.reasoning = copy(trim(&content[..think_end]))?;
                 content = &content[think_end + reasoning.close.len()..];
-                set_text(&mut parsed, after_separator(content, separator), raw, track)?;
+                let after = after_separator(content, separator);
+                text_base_offset = base_offset + offset_in(raw, after);
+                set_text(&mut parsed, after, raw, track)?;
             }
         }
         Initial::Auto => {
@@ -76,6 +167,8 @@ pub fn parse(
             let think_start = if !reasoning.open.is_empty()
                 && leading != NPOS
                 && content[leading..].starts_with(&reasoning.open)
+                && (!reasoning.strict_open
+                    || has_control_at(controls, base_offset + leading, ControlKind::ReasoningOpen))
             {
                 leading
             } else {
@@ -83,8 +176,20 @@ pub fn parse(
             };
             if think_start != NPOS {
                 let think_content_start = think_start + reasoning.open.len();
-                let mut think_end = find(content, &reasoning.close, think_content_start);
-                let marker = tool_marker(&content[think_content_start..], quotes);
+                let mut think_end = find_marker(
+                    content,
+                    base_offset,
+                    think_content_start,
+                    &reasoning.close,
+                    reasoning.strict_close,
+                    ControlKind::ReasoningClose,
+                    controls,
+                );
+                let marker = tool_marker(
+                    &content[think_content_start..],
+                    base_offset + think_content_start,
+                    quotes,
+                );
                 if marker != NPOS && think_content_start + marker < think_end {
                     think_end = NPOS;
                 }
@@ -92,6 +197,7 @@ pub fn parse(
                     parsed.reasoning = copy(trim(&content[think_content_start..think_end]))?;
                     let remaining =
                         after_separator(&content[think_end + reasoning.close.len()..], separator);
+                    let remaining_base = base_offset + offset_in(raw, remaining);
                     if think_start > 0 {
                         set_text(&mut parsed, &content[..think_start], raw, track)?;
                         parsed.text.try_reserve(remaining.len())?;
@@ -102,7 +208,9 @@ pub fn parse(
                                 size: remaining.len(),
                             });
                         }
+                        text_base_offset = remaining_base.saturating_sub(think_start);
                     } else {
+                        text_base_offset = remaining_base;
                         set_text(&mut parsed, remaining, raw, track)?;
                     }
                 } else {
@@ -111,7 +219,17 @@ pub fn parse(
                     set_text(&mut parsed, &content[..think_start], raw, track)?;
                     if marker != NPOS {
                         reasoning_call_context = remaining;
-                        unfinished_reasoning_quote = quotes.unclosed_at(marker);
+                        reasoning_call_base = base_offset + think_content_start;
+                        let marker_is_control = strict_tool
+                            && !qwen_open.is_empty()
+                            && remaining[marker..].starts_with(qwen_open)
+                            && has_control_at(
+                                controls,
+                                reasoning_call_base + marker,
+                                ControlKind::ToolOpen,
+                            );
+                        unfinished_reasoning_quote =
+                            !marker_is_control && quotes.unclosed_at(marker);
                         parsed.text.try_reserve(remaining.len() - marker)?;
                         parsed.text.extend_from_slice(&remaining[marker..]);
                         if track {
@@ -120,9 +238,12 @@ pub fn parse(
                                 size: remaining.len() - marker,
                             });
                         }
+                        text_base_offset =
+                            (reasoning_call_base + marker).saturating_sub(think_start);
                     }
                 }
             } else {
+                text_base_offset = base_offset;
                 set_text(&mut parsed, content, raw, track)?;
             }
         }
@@ -134,14 +255,30 @@ pub fn parse(
             } else {
                 content
             };
+            text_base_offset = base_offset + offset_in(raw, text);
             set_text(&mut parsed, text, raw, track)?;
         }
     }
 
     quotes.reset(&parsed.text, 0);
-    let marker = earliest(&parsed.text, markers, quotes, 0);
+    let marker = earliest_with_controls(
+        &parsed.text,
+        text_base_offset,
+        markers,
+        quotes,
+        0,
+        strict_tool,
+        qwen_open,
+        controls,
+    );
     if choice != ToolChoice::None && !tools.is_empty() && marker != NPOS {
-        if partial && (unfinished_reasoning_quote || quotes.unclosed_at(marker)) {
+        let marker_is_control = strict_tool
+            && !qwen_open.is_empty()
+            && parsed.text[marker..].starts_with(qwen_open)
+            && has_control_at(controls, text_base_offset + marker, ControlKind::ToolOpen);
+        if partial
+            && (unfinished_reasoning_quote || (!marker_is_control && quotes.unclosed_at(marker)))
+        {
             return Ok(parsed);
         }
         let mut spans = Vec::new();
@@ -153,12 +290,15 @@ pub fn parse(
             if markup.qwen_calls && text_from_tools.starts_with(&markup.qwen_open) {
                 qwen::parse_calls(
                     &parsed.text,
+                    text_base_offset,
                     &markup.qwen_open,
                     tools,
                     &mut parsed.calls,
                     None,
                     unfinished_reasoning_quote,
                     partial,
+                    strict_tool,
+                    controls,
                     host,
                 )?;
             } else {
@@ -178,13 +318,23 @@ pub fn parse(
             // The tentative implicit end of reasoning was an invalid quoted
             // example. Preserve it in its original phase, including a later
             // explicit boundary.
-            let end = find(reasoning_call_context, &reasoning.close, 0);
+            let end = find_marker(
+                reasoning_call_context,
+                reasoning_call_base,
+                0,
+                &reasoning.close,
+                reasoning.strict_close,
+                ControlKind::ReasoningClose,
+                controls,
+            );
             if end != NPOS {
                 let after = end + reasoning.close.len();
                 parsed = parse(
                     &reasoning_call_context[after..],
+                    reasoning_call_base + after,
                     Initial::Content,
                     config,
+                    controls,
                     enforce_required,
                     quotes,
                     partial,
@@ -199,7 +349,16 @@ pub fn parse(
             parsed.reasoning = copy(substr(reasoning_call_context, 0, end))?;
             return Ok(parsed);
         }
-        if parsed.calls.is_empty() && quotes.unclosed_at(marker) && !required {
+        if parsed.calls.is_empty() && !marker_is_control && quotes.unclosed_at(marker) && !required
+        {
+            if reasoning.strict_close {
+                strip_duplicate_reasoning_close(
+                    &mut parsed,
+                    text_base_offset,
+                    &reasoning.close,
+                    controls,
+                )?;
+            }
             return Ok(parsed);
         }
         // An explicit stop can interrupt a call before its closing tags. Keep
@@ -243,9 +402,25 @@ pub fn parse(
                 cursor = marker + end;
             }
             if !spans.is_empty() {
-                let mut unfinished = earliest(&full, markers, quotes, cursor);
+                let mut unfinished = earliest_with_controls(
+                    &full,
+                    text_base_offset,
+                    markers,
+                    quotes,
+                    cursor,
+                    strict_tool,
+                    qwen_open,
+                    controls,
+                );
                 if unfinished == NPOS && !enforce_required && required {
-                    let held = held_prefix(&full, full.len(), markers, quotes);
+                    let held = held_prefix_with_controls(
+                        &full,
+                        full.len(),
+                        markers,
+                        quotes,
+                        strict_tool,
+                        qwen_open,
+                    );
                     if held > 0 {
                         unfinished = full.len() - held;
                     }
@@ -281,6 +456,9 @@ pub fn parse(
         let part = copy(part)?;
         parsed.text = part;
         parsed.spans = spans;
+    }
+    if reasoning.strict_close {
+        strip_duplicate_reasoning_close(&mut parsed, text_base_offset, &reasoning.close, controls)?;
     }
     if enforce_required && required && parsed.calls.is_empty() {
         return Err(Error::ToolChoiceUnsatisfied(Unsatisfied::NotProduced));

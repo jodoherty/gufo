@@ -44,6 +44,21 @@ struct GenerationMarkup {
 /// (openai_chat.cpp) define it.
 GenerationMarkup SelectGenerationMarkup(const std::optional<std::string>& id);
 
+/// Control token classification for a fed piece or byte span in a response.
+enum class GenerationControl : std::uint32_t {
+  kNone = 0,
+  kReasoningOpen = 1,
+  kReasoningClose = 2,
+  kToolOpen = 3,
+};
+
+/// A control token's byte range `[begin, begin + size)` in raw decoded text.
+struct GenerationControlSpan {
+  std::size_t begin{0};
+  std::size_t size{0};
+  GenerationControl kind{GenerationControl::kNone};
+};
+
 /// What one response is parsed with. `tools` must outlive the parser.
 struct GenerationSetup {
   TextGenerationBackend::InitialOutputState initial{
@@ -58,6 +73,12 @@ struct GenerationSetup {
   bool track_spans{false};
   /// Fed pieces are only buffered: tool deltas come from the final parse.
   bool buffered{false};
+  /// reasoning.open only matches pieces/spans tagged kReasoningOpen.
+  bool strict_reasoning_open{false};
+  /// reasoning.close only matches pieces/spans tagged kReasoningClose.
+  bool strict_reasoning_close{false};
+  /// qwen_open only matches pieces/spans tagged kToolOpen.
+  bool strict_tool_open{false};
 };
 
 /// One event of the Rust parser (include/gufo/generation_parse.h); the views
@@ -98,7 +119,8 @@ public:
   GenerationStream(const GenerationStream&) = delete;
   GenerationStream& operator=(const GenerationStream&) = delete;
 
-  bool Feed(std::string_view bytes, const GenerationEventFn& on_event);
+  bool Feed(std::string_view bytes, const GenerationEventFn& on_event,
+            GenerationControl control = GenerationControl::kNone);
   bool Finish(bool enforce_required, bool interrupted,
               const GenerationEventFn& on_event);
 
@@ -125,8 +147,9 @@ struct GeneratedText {
 
 /// Parses a whole response, which may hold malformed UTF-8; throws as
 /// GenerationStream does.
-GeneratedText ParseGeneratedText(const GenerationSetup& setup,
-                                 std::string_view bytes, bool enforce_required);
+GeneratedText ParseGeneratedText(
+    const GenerationSetup& setup, std::string_view bytes, bool enforce_required,
+    std::span<const GenerationControlSpan> controls = {});
 
 }  // namespace gufo::server
 

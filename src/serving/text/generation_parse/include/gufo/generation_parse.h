@@ -147,6 +147,26 @@ typedef enum GufoGenerationToolChoice {
 /* The dialect's tagged values carry no type: the declared schema settles
    each is_string. */
 #define GUFO_GENERATION_UNTYPED_VALUES 64u
+/* reasoning_open only matches pieces tagged CONTROL_REASONING_OPEN. */
+#define GUFO_GENERATION_STRICT_REASONING_OPEN 128u
+/* reasoning_close only matches pieces tagged CONTROL_REASONING_CLOSE. */
+#define GUFO_GENERATION_STRICT_REASONING_CLOSE 256u
+/* qwen_open only matches pieces tagged CONTROL_TOOL_OPEN. */
+#define GUFO_GENERATION_STRICT_TOOL_OPEN 512u
+
+typedef enum GufoGenerationControl {
+  GUFO_GENERATION_CONTROL_NONE = 0,
+  GUFO_GENERATION_CONTROL_REASONING_OPEN = 1,
+  GUFO_GENERATION_CONTROL_REASONING_CLOSE = 2,
+  GUFO_GENERATION_CONTROL_TOOL_OPEN = 3,
+} GufoGenerationControl;
+
+/* A control token span [begin, begin + size) in the raw decoded bytes. */
+typedef struct GufoGenerationControlSpan {
+  size_t begin;
+  size_t size;
+  uint32_t kind; /* GufoGenerationControl */
+} GufoGenerationControlSpan;
 
 /* Every pointer is read during gufo_generation_new or gufo_generation_parse
    only; the callbacks and context stay in use until the handle is freed. */
@@ -245,6 +265,13 @@ GufoGenerationStatus gufo_generation_feed(GufoGeneration* handle,
                                           GufoGenerationEventFn event,
                                           void* context);
 
+/* As gufo_generation_feed, with a GufoGenerationControl tag for this piece. */
+GufoGenerationStatus gufo_generation_feed_control(GufoGeneration* handle,
+                                                  const uint8_t* bytes,
+                                                  size_t len, uint32_t control,
+                                                  GufoGenerationEventFn event,
+                                                  void* context);
+
 /* Ends the response: the final tool and text deltas, then the final events.
    enforce_required fails an unmet tool_choice required; interrupted (a stop
    before the model's own end) lets unfinished streamed calls lapse. */
@@ -260,6 +287,12 @@ GufoGenerationStatus gufo_generation_parse(const GufoGenerationConfig* config,
                                            int enforce_required,
                                            GufoGenerationEventFn event,
                                            void* context);
+
+/* As gufo_generation_parse, with sorted control token spans in bytes. */
+GufoGenerationStatus gufo_generation_parse_controls(
+    const GufoGenerationConfig* config, const uint8_t* bytes, size_t len,
+    const GufoGenerationControlSpan* controls, size_t control_count,
+    int enforce_required, GufoGenerationEventFn event, void* context);
 
 #ifdef __cplusplus
 }

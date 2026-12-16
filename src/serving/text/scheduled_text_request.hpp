@@ -94,6 +94,7 @@ struct SessionTable {
 struct OutputPiece {
   std::string text;
   std::optional<DecodedLogprobs> logprobs;
+  std::optional<TextRunnerToken> token_id;
 };
 
 struct ScheduledRequest {

@@ -184,12 +184,14 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
 
 [[nodiscard]] bool PublishPiece(
     const std::shared_ptr<ScheduledRequest>& request, std::string text,
-    const DecodedLogprobs* logprobs = nullptr) {
+    const DecodedLogprobs* logprobs = nullptr,
+    std::optional<TextRunnerToken> token_id = std::nullopt) {
   if (!request->publish_token_pieces) {
     return true;
   }
   OutputPiece piece{std::move(text),
-                    logprobs ? std::optional(*logprobs) : std::nullopt};
+                    logprobs ? std::optional(*logprobs) : std::nullopt,
+                    token_id};
   const std::size_t piece_bytes = QueuedPieceCost(piece);
   std::string_view reason;
   std::size_t buffered = 0;
@@ -1809,8 +1811,11 @@ struct TextGenerationScheduler::Impl {
     const auto piece = request->stop_filter.enabled()
                            ? request->stop_filter.Push(selection.piece)
                            : selection.piece;
+    const std::optional<TextRunnerToken> token_id =
+        request->stop_filter.enabled() ? std::nullopt
+                                       : std::optional(selection.token);
     if ((!piece.empty() || !request->stop_filter.enabled() || logprobs) &&
-        !PublishPiece(request, piece, logprobs)) {
+        !PublishPiece(request, piece, logprobs, token_id)) {
       CompleteFailure(request,
                       std::make_exception_ptr(TextGenerationError(
                           TextGenerationErrorCode::kOutputBackpressure,
@@ -2954,8 +2959,9 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
                  ? 0
                  : impl_->trace->piece_ends.back()) +
             piece.text.size());
-      deliver(on_token, TokenPiece(piece.text, piece.logprobs ? &*piece.logprobs
-                                                              : nullptr));
+      deliver(on_token, TokenPiece(piece.text,
+                                   piece.logprobs ? &*piece.logprobs : nullptr,
+                                   piece.token_id));
     }
     if (terminal) {
       break;

@@ -307,7 +307,9 @@ struct InferenceBackend::Impl {
           qwen_verbatim_values_(qwen_verbatim_values),
           qwen_compact_call_header_(qwen_compact_call_header),
           initial_(initial),
-          reasoning_(state_->scheduler->runner().ReasoningDelimiters()) {}
+          reasoning_(state_->scheduler->runner().ReasoningDelimiters()),
+          control_tokens_(
+              ResolveControlTokens(state_->scheduler->runner(), reasoning_)) {}
 
     /// Hands the request its TP2 half, which it then ends.
     void AttachTp(std::unique_ptr<TpRequest> tp) noexcept {
@@ -387,7 +389,33 @@ struct InferenceBackend::Impl {
       return qwen_compact_call_header_;
     }
 
+    ControlTokens ControlTokenIds() const override { return control_tokens_; }
+
   private:
+    static std::optional<tokenization::TokenId> ResolveSingleControlToken(
+        const ext::TextModelRunner& runner, std::string_view marker) {
+      if (marker.empty())
+        return std::nullopt;
+      const auto tokens = runner.TokenizeControl(marker);
+      if (tokens.size() != 1)
+        return std::nullopt;
+      const auto id = tokens.front();
+      if (runner.Decode(std::span(&id, 1)) != marker)
+        return std::nullopt;
+      return id;
+    }
+
+    static ControlTokens ResolveControlTokens(
+        const ext::TextModelRunner& runner,
+        const ext::ReasoningMarkup& reasoning) {
+      return {
+          .reasoning_open = ResolveSingleControlToken(runner, reasoning.open),
+          .reasoning_close = ResolveSingleControlToken(runner, reasoning.close),
+          .tool_open = ResolveSingleControlToken(
+              runner, tokenization::QwenToolSyntax::kCallOpen),
+      };
+    }
+
     std::shared_ptr<const State> state_;
     TextGenerationScheduler::Request request_;
     const std::optional<sampling::JsonConstraint::ToolFormat> tool_format_;
@@ -396,6 +424,7 @@ struct InferenceBackend::Impl {
     const bool qwen_compact_call_header_;
     const InitialOutputState initial_;
     const ext::ReasoningMarkup reasoning_;
+    const ControlTokens control_tokens_;
     std::unique_ptr<TpRequest> tp_;
   };
 
