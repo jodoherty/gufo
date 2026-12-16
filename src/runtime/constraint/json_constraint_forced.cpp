@@ -12,10 +12,83 @@
 
 namespace gufo::sampling {
 
+JsonConstraint::State JsonConstraint::Advance(const State& state,
+                                              unsigned char byte, bool control,
+                                              bool strict_close,
+                                              bool strict_tool) const {
+  State next;
+  for (const auto& stack : state) {
+    if (stack.symbols.empty())
+      continue;
+    const auto symbol = stack.symbols.back();
+    if (control && !(symbol & kControl))
+      continue;
+    if (symbol & kLexeme) {
+      const auto& lexeme = lexemes_.at(symbol & kSymbolMask);
+      if (!lexeme->AllowsByte(byte))
+        continue;
+      auto lexeme_state = stack.lexeme;
+      const auto result = lexeme->AdvanceControl(lexeme_state, byte, control,
+                                                 strict_close, strict_tool);
+      if (!result.prefix && !result.complete)
+        continue;
+      Stack candidate{stack.symbols, std::move(lexeme_state),
+                      stack.used_parameters};
+      if (result.complete) {
+        if (result.prefix)
+          next.push_back(candidate);
+        candidate.symbols.pop_back();
+        candidate.lexeme.clear();
+      }
+      next.push_back(std::move(candidate));
+    } else if (classes_.at(symbol & kSymbolMask).test(byte)) {
+      next.push_back(stack);
+      auto& symbols = next.back().symbols;
+      symbols.pop_back();
+      if (!control && !symbols.empty()) {
+        if (strict_close && symbols.back() == reasoning_close_enter_)
+          symbols.back() = reasoning_close_base_;
+        else if (strict_tool && symbols.back() == prose_enter_)
+          symbols.back() = prose_base_;
+      }
+    }
+  }
+  return Expand(std::move(next));
+}
+
 bool JsonConstraint::AllowsControl(const State& state) const {
   return std::ranges::any_of(state, [](const auto& stack) {
     return !stack.symbols.empty() && (stack.symbols.back() & kControl) != 0;
   });
+}
+
+bool ConstraintVocabulary::StrictClose(
+    const JsonConstraint& grammar) const noexcept {
+  if (grammar.reasoning_close_.empty() || control_tokens_.empty())
+    return false;
+  for (const auto token : control_tokens_) {
+    if (pieces_[token].text == grammar.reasoning_close_)
+      return true;
+  }
+  return false;
+}
+
+bool ConstraintVocabulary::StrictTool(
+    const JsonConstraint& grammar) const noexcept {
+  if (control_tokens_.empty())
+    return false;
+  const auto has_prefix = [&](std::string_view marker) {
+    if (marker.empty())
+      return false;
+    for (const auto token : control_tokens_) {
+      const auto& text = pieces_[token].text;
+      if (text.size() >= 2 && marker.starts_with(text))
+        return true;
+    }
+    return false;
+  };
+  return has_prefix(grammar.tool_open_marker_) ||
+         has_prefix(grammar.reasoning_tool_prefix_);
 }
 
 JsonConstraint::State ConstraintVocabulary::Accept(
@@ -27,9 +100,12 @@ JsonConstraint::State ConstraintVocabulary::Accept(
     return state;
   if (piece.stop || piece.text.empty())
     throw ConstraintRuntimeError("invalid token accepted by JSON constraint");
+  const bool strict_close = StrictClose(grammar);
+  const bool strict_tool = StrictTool(grammar);
   auto next = state;
   for (unsigned char byte : piece.text)
-    next = grammar.Advance(next, byte, piece.control);
+    next =
+        grammar.Advance(next, byte, piece.control, strict_close, strict_tool);
   if (next.empty())
     throw ConstraintRuntimeError("invalid token accepted by JSON constraint");
   return next;
@@ -47,9 +123,12 @@ bool ConstraintVocabulary::Allows(const JsonConstraint& grammar,
     return grammar.automatic_tools_ && grammar.Complete(state);
   if (piece.control && !grammar.AllowsControl(state))
     return false;
+  const bool strict_close = StrictClose(grammar);
+  const bool strict_tool = StrictTool(grammar);
   auto next = state;
   for (const unsigned char byte : piece.text) {
-    next = grammar.Advance(next, byte, piece.control);
+    next =
+        grammar.Advance(next, byte, piece.control, strict_close, strict_tool);
     if (next.empty())
       return false;
   }

@@ -33,6 +33,14 @@ public:
     state += static_cast<char>(byte);
     return Check(state);
   }
+  virtual Match AdvanceControl(std::string& state, unsigned char byte,
+                               bool control, bool strict_close,
+                               bool strict_tool) const {
+    (void)control;
+    (void)strict_close;
+    (void)strict_tool;
+    return Advance(state, byte);
+  }
   virtual bool CacheTransitions() const { return false; }
   virtual void CanonicalMaskState(std::string&, std::size_t) const {}
   // Native reasoning can consume any nonempty token without '<' while neither

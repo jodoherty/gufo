@@ -2607,6 +2607,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
       return found->second;
   }
   auto grammar = std::shared_ptr<JsonConstraint>(new JsonConstraint(*answer));
+  grammar->reasoning_close_ = std::string(close);
   grammar->reasoning_rules_ = static_cast<std::uint32_t>(answer->rules_.size());
   grammar->reasoning_lexemes_ =
       static_cast<std::uint32_t>(answer->lexemes_.size());
@@ -2657,6 +2658,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
                  ? answer->root_
                  : base + static_cast<std::uint32_t>(matched)});
       }
+    }
+    if (close.size() >= 2) {
+      grammar->reasoning_close_base_ = base;
+      grammar->reasoning_close_enter_ = base + 1;
     }
     grammar->root_ = base;
   }
@@ -2839,6 +2844,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     return base;
   };
   const auto prose = plain_answer && !forbid_calls ? text(calls) : UINT32_MAX;
+  if (prose != UINT32_MAX && marker.size() >= 2) {
+    grammar->tool_open_marker_ = std::string(marker);
+    grammar->prose_base_ = prose;
+    grammar->prose_enter_ = prose + 1;
+  }
   if (forbid_calls) {
     // Text whose automaton never completes the marker; a complete
     // `forbid_end` ends it. The states are the proper prefixes of both
@@ -3079,42 +3089,7 @@ JsonConstraint::State JsonConstraint::Start() const {
 
 JsonConstraint::State JsonConstraint::Advance(const State& state,
                                               unsigned char byte) const {
-  return Advance(state, byte, false);
-}
-
-JsonConstraint::State JsonConstraint::Advance(const State& state,
-                                              unsigned char byte,
-                                              bool control) const {
-  State next;
-  for (const auto& stack : state) {
-    if (stack.symbols.empty())
-      continue;
-    const auto symbol = stack.symbols.back();
-    if (control && !(symbol & kControl))
-      continue;
-    if (symbol & kLexeme) {
-      const auto& lexeme = lexemes_.at(symbol & kSymbolMask);
-      if (!lexeme->AllowsByte(byte))
-        continue;
-      auto lexeme_state = stack.lexeme;
-      const auto result = lexeme->Advance(lexeme_state, byte);
-      if (!result.prefix && !result.complete)
-        continue;
-      Stack candidate{stack.symbols, std::move(lexeme_state),
-                      stack.used_parameters};
-      if (result.complete) {
-        if (result.prefix)
-          next.push_back(candidate);
-        candidate.symbols.pop_back();
-        candidate.lexeme.clear();
-      }
-      next.push_back(std::move(candidate));
-    } else if (classes_.at(symbol & kSymbolMask).test(byte)) {
-      next.push_back(stack);
-      next.back().symbols.pop_back();
-    }
-  }
-  return Expand(std::move(next));
+  return Advance(state, byte, false, false, false);
 }
 
 bool JsonConstraint::Complete(const State& state) const {
@@ -3271,6 +3246,8 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
   // Numeric predicates retain their scalar text; strings use compact lexer/DFA
   // states. Walk numeric branches with depth-bounded scratch rather than
   // allocating a 256-way transition table for every vocabulary prefix.
+  const bool strict_close = StrictClose(grammar);
+  const bool strict_tool = StrictTool(grammar);
   auto direct = [&](auto&& self, std::uint32_t node,
                     const JsonConstraint::State& current) -> void {
     if (++work > kMaxWork)
@@ -3280,7 +3257,8 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
       mask[token] = 1;
     for (auto child = trie_[node].child; child != UINT32_MAX;
          child = trie_[child].sibling) {
-      auto next = grammar.Advance(current, trie_[child].byte);
+      auto next = grammar.Advance(current, trie_[child].byte, false,
+                                  strict_close, strict_tool);
       if (!next.empty())
         self(self, child, next);
     }
@@ -3301,7 +3279,8 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
       const auto byte = trie_[child].byte;
       auto& transition = states[current].next[byte];
       if (transition == UINT32_MAX) {
-        auto next = grammar.Advance(states[current].state, byte);
+        auto next = grammar.Advance(states[current].state, byte, false,
+                                    strict_close, strict_tool);
         if (next.empty()) {
           transition = kRejected;
           continue;

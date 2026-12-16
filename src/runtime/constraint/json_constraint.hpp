@@ -249,7 +249,8 @@ private:
       bool forbid_calls = false, std::string_view forbid_end = {});
   State CanonicalMaskState(const State& state, std::size_t token_bytes) const;
   State Expand(State state) const;
-  State Advance(const State& state, unsigned char byte, bool control) const;
+  State Advance(const State& state, unsigned char byte, bool control,
+                bool strict_close = false, bool strict_tool = false) const;
   // Whether any active leaf in `state` is structural framing or reasoning
   // markup that may match a control token.
   bool AllowsControl(const State& state) const;
@@ -269,11 +270,20 @@ private:
   std::string prompt_;
   bool stop_only_when_complete_{true};
   bool automatic_tools_{false};
+  std::string reasoning_close_;
   std::string reasoning_tool_prefix_;
+  std::string tool_open_marker_;
   std::uint32_t reasoning_tool_root_{0};
   // WithReasoning's rules and lexemes are numbered from these on.
   std::uint32_t reasoning_rules_{UINT32_MAX};
   std::uint32_t reasoning_lexemes_{UINT32_MAX};
+  // Entry states of the byte-level reasoning-close and prose-to-tool automata.
+  // When the vocabulary supplies a control token for the delimiter, ordinary
+  // BPE tokens stay at *_base_ instead of entering *_enter_.
+  std::uint32_t reasoning_close_base_{UINT32_MAX};
+  std::uint32_t reasoning_close_enter_{UINT32_MAX};
+  std::uint32_t prose_base_{UINT32_MAX};
+  std::uint32_t prose_enter_{UINT32_MAX};
 };
 
 class ConstraintVocabulary {
@@ -311,6 +321,8 @@ public:
 
 private:
   friend struct TokenConstraint;
+  [[nodiscard]] bool StrictClose(const JsonConstraint& grammar) const noexcept;
+  [[nodiscard]] bool StrictTool(const JsonConstraint& grammar) const noexcept;
   struct Node {
     std::uint32_t child{UINT32_MAX};
     std::uint32_t sibling{UINT32_MAX};
