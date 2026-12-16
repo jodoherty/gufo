@@ -2,11 +2,12 @@
 //! host callbacks, and the opaque streaming handle.
 
 use crate::config::{
-    Config, DialectScan, Envelope, Error, Host, Initial, Markup, Mode, QwenCall, QwenParameter,
-    QwenScan, Reasoning, ScannedArgument, ScannedCall, Tool, ToolChoice, Unsatisfied,
+    Config, ControlKind, ControlSpan, DialectScan, Envelope, Error, Host, Initial, Markup, Mode,
+    QwenCall, QwenParameter, QwenScan, Reasoning, ScannedArgument, ScannedCall, Tool, ToolChoice,
+    Unsatisfied,
 };
 use crate::events::{Event, Sink, Span};
-use crate::parse::{emit_final, parse};
+use crate::parse::{emit_final, parse_with_controls};
 use crate::quote::QuoteTracker;
 use crate::stream::Stream;
 use crate::stream::utf8::Decoder;
@@ -130,6 +131,27 @@ pub const GUFO_GENERATION_DIALECT: u32 = 4;
 pub const GUFO_GENERATION_TRACK_SPANS: u32 = 8;
 pub const GUFO_GENERATION_BUFFERED: u32 = 16;
 pub const GUFO_GENERATION_REASONING_REPEATS: u32 = 32;
+pub const GUFO_GENERATION_STRICT_REASONING_OPEN: u32 = 64;
+pub const GUFO_GENERATION_STRICT_REASONING_CLOSE: u32 = 128;
+pub const GUFO_GENERATION_STRICT_TOOL_OPEN: u32 = 256;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GufoGenerationControlSpan {
+    pub begin: usize,
+    pub size: usize,
+    pub kind: u32,
+}
+
+fn decode_control(kind: u32) -> Result<ControlKind, Error> {
+    match kind {
+        0 => Ok(ControlKind::None),
+        1 => Ok(ControlKind::ReasoningOpen),
+        2 => Ok(ControlKind::ReasoningClose),
+        3 => Ok(ControlKind::ToolOpen),
+        _ => Err(Error::Internal),
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -248,7 +270,10 @@ unsafe fn decode(raw: &GufoGenerationConfig) -> Result<Config, Error> {
         | GUFO_GENERATION_DIALECT
         | GUFO_GENERATION_TRACK_SPANS
         | GUFO_GENERATION_BUFFERED
-        | GUFO_GENERATION_REASONING_REPEATS;
+        | GUFO_GENERATION_REASONING_REPEATS
+        | GUFO_GENERATION_STRICT_REASONING_OPEN
+        | GUFO_GENERATION_STRICT_REASONING_CLOSE
+        | GUFO_GENERATION_STRICT_TOOL_OPEN;
     if raw.flags & !known != 0 {
         return Err(Error::Internal);
     }
@@ -264,6 +289,7 @@ unsafe fn decode(raw: &GufoGenerationConfig) -> Result<Config, Error> {
                 dialect: raw.flags & GUFO_GENERATION_DIALECT != 0,
                 reasoning_separator: copy_bytes(raw.reasoning_separator)?,
                 qwen_open: copy_bytes(raw.qwen_open)?,
+                strict_tool_open: raw.flags & GUFO_GENERATION_STRICT_TOOL_OPEN != 0,
                 envelope: Envelope {
                     heads: strings(raw.envelope_heads, raw.envelope_head_count)?,
                     parameters: strings(raw.envelope_parameters, raw.envelope_parameter_count)?,
@@ -274,6 +300,8 @@ unsafe fn decode(raw: &GufoGenerationConfig) -> Result<Config, Error> {
                 open: copy_bytes(raw.reasoning_open)?,
                 close: copy_bytes(raw.reasoning_close)?,
                 repeats: raw.flags & GUFO_GENERATION_REASONING_REPEATS != 0,
+                strict_open: raw.flags & GUFO_GENERATION_STRICT_REASONING_OPEN != 0,
+                strict_close: raw.flags & GUFO_GENERATION_STRICT_REASONING_CLOSE != 0,
             },
             gufo_ffi::input(raw.tools, raw.tool_count).ok_or(Error::Internal)?,
         )
@@ -658,6 +686,24 @@ pub unsafe extern "C" fn gufo_generation_feed(
     event: Option<GufoGenerationEventFn>,
     context: *mut c_void,
 ) -> GufoGenerationStatus {
+    // SAFETY: delegates directly with identical invariants.
+    unsafe { gufo_generation_feed_control(handle, bytes, len, 0, event, context) }
+}
+
+/// As `gufo_generation_feed`, with a `GufoGenerationControl` tag for this piece.
+///
+/// # Safety
+/// As for `gufo_generation_feed`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gufo_generation_feed_control(
+    handle: *mut GufoGeneration,
+    bytes: *const u8,
+    len: usize,
+    control: u32,
+    event: Option<GufoGenerationEventFn>,
+    context: *mut c_void,
+) -> GufoGenerationStatus {
     // SAFETY: the caller passes a live handle; `as_mut` rejects null.
     let (Some(generation), Some(event)) = (unsafe { handle.as_mut() }, event) else {
         return GufoGenerationStatus::Internal;
@@ -666,7 +712,9 @@ pub unsafe extern "C" fn gufo_generation_feed(
         // SAFETY: the caller guarantees `len` readable bytes.
         let bytes = unsafe { gufo_ffi::input(bytes, len) }?;
         let mut sink = CSink { event, context };
-        let result = generation.stream.feed(bytes, &mut generation.host, &mut sink);
+        let result = decode_control(control).and_then(|kind| {
+            generation.stream.feed_control(bytes, kind, &mut generation.host, &mut sink)
+        });
         Some(status(result, &mut sink))
     })
 }
@@ -718,6 +766,38 @@ pub unsafe extern "C" fn gufo_generation_parse(
     event: Option<GufoGenerationEventFn>,
     context: *mut c_void,
 ) -> GufoGenerationStatus {
+    // SAFETY: delegates directly with identical invariants.
+    unsafe {
+        gufo_generation_parse_controls(
+            config,
+            bytes,
+            len,
+            std::ptr::null(),
+            0,
+            enforce_required,
+            event,
+            context,
+        )
+    }
+}
+
+/// As `gufo_generation_parse`, with sorted control-token spans in `bytes`.
+///
+/// # Safety
+/// As for `gufo_generation_parse`; `controls` points to `control_count`
+/// readable spans or `control_count` is 0.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gufo_generation_parse_controls(
+    config: *const GufoGenerationConfig,
+    bytes: *const u8,
+    len: usize,
+    controls: *const GufoGenerationControlSpan,
+    control_count: usize,
+    enforce_required: c_int,
+    event: Option<GufoGenerationEventFn>,
+    context: *mut c_void,
+) -> GufoGenerationStatus {
     let Some(event) = event else {
         return GufoGenerationStatus::Internal;
     };
@@ -726,16 +806,27 @@ pub unsafe extern "C" fn gufo_generation_parse(
         let raw = unsafe { config.as_ref() }?;
         // SAFETY: the caller guarantees `len` readable bytes.
         let bytes = unsafe { gufo_ffi::input(bytes, len) }?;
+        // SAFETY: the caller guarantees `control_count` readable spans.
+        let raw_controls = unsafe { gufo_ffi::input(controls, control_count) }?;
         let mut sink = CSink { event, context };
         let result = (|| {
             // SAFETY: the config's pointers are valid during this call.
             let config = unsafe { decode(raw) }?;
+            let mut parsed_controls = Vec::new();
+            parsed_controls.try_reserve(raw_controls.len())?;
+            for span in raw_controls {
+                let kind = decode_control(span.kind)?;
+                if kind != ControlKind::None {
+                    parsed_controls.push(ControlSpan { begin: span.begin, size: span.size, kind });
+                }
+            }
             let mut host = CHost::new(raw);
             let mut decoded = Vec::new();
             Decoder::default().push(bytes, true, &mut decoded)?;
-            let parsed = parse(
+            let parsed = parse_with_controls(
                 &decoded,
                 &config,
+                &parsed_controls,
                 enforce_required != 0,
                 false,
                 config.track_spans,

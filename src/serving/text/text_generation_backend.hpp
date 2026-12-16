@@ -316,6 +316,16 @@ public:
     [[nodiscard]] virtual ReasoningMarkup ReasoningDelimiters() const {
       return {"<think>", "</think>"};
     }
+    /// Single-token control IDs resolved from the runner's tokenizer for the
+    /// request's reasoning and tool wrapper markers. When present, the response
+    /// parser matches those markers only on the actual control token ID rather
+    /// than literal text spelling the same characters.
+    struct ControlTokens {
+      std::optional<tokenization::TokenId> reasoning_open;
+      std::optional<tokenization::TokenId> reasoning_close;
+      std::optional<tokenization::TokenId> tool_open;
+    };
+    [[nodiscard]] virtual ControlTokens ControlTokenIds() const { return {}; }
   };
 
   TextGenerationBackend() = default;

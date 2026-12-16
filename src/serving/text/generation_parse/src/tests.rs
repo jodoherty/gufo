@@ -123,6 +123,8 @@ fn config(initial: Initial, choice: ToolChoice, dialect: bool) -> Config {
             open: b"<think>".to_vec(),
             close: b"</think>".to_vec(),
             repeats: false,
+            strict_open: false,
+            strict_close: false,
         },
         markup: Markup {
             markers: bytes(if dialect { &["<call:"] } else { &["<tool_call>"] }),
@@ -133,6 +135,7 @@ fn config(initial: Initial, choice: ToolChoice, dialect: bool) -> Config {
             dialect,
             reasoning_separator: b"\r\n".to_vec(),
             qwen_open: b"<tool_call>".to_vec(),
+            strict_tool_open: false,
             envelope: Envelope {
                 heads: bytes(&["<invoke name="]),
                 parameters: bytes(&["<parameter name="]),
@@ -947,4 +950,160 @@ fn dialect_strings_outside_their_schema_take_its_json_type() {
         assert_eq!(error, None);
         assert_eq!(streamed, whole);
     }
+}
+
+fn run_controls(
+    config: &Config,
+    pieces: &[(&[u8], crate::config::ControlKind)],
+    interrupted: bool,
+) -> (Vec<String>, Option<Error>) {
+    let mut stream = Stream::new(config.clone());
+    let mut reasoning = Vec::new();
+    let mut content = Vec::new();
+    let mut tools: Vec<(String, String, bool)> = Vec::new();
+    let mut finals = Vec::new();
+    let mut sink = |event: Event<'_>| {
+        match event {
+            Event::ReasoningDelta { text, .. } => reasoning.extend_from_slice(text),
+            Event::ContentDelta { text, .. } => content.extend_from_slice(text),
+            Event::ToolDelta { index, name, arguments, begin, complete } => {
+                if begin {
+                    assert_eq!(index, tools.len());
+                    tools.push((String::from_utf8(name.to_vec()).unwrap(), String::new(), false));
+                }
+                tools[index].1.push_str(std::str::from_utf8(arguments).unwrap());
+                tools[index].2 = complete;
+            }
+            Event::FinalReasoning { text } => {
+                finals.push(format!("final reasoning {:?}", String::from_utf8_lossy(text)))
+            }
+            Event::FinalContent { text, .. } => {
+                finals.push(format!("final content {:?}", String::from_utf8_lossy(text)))
+            }
+            Event::FinalCall { index, name, arguments } => finals.push(format!(
+                "final call {index} {} {}",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(arguments)
+            )),
+            Event::FinalEnd { hide_tool_markup } => {
+                finals.push(format!("final end {hide_tool_markup}"))
+            }
+        }
+        true
+    };
+    let mut error = None;
+    for &(piece, control) in pieces {
+        if let Err(err) = stream.feed_control(piece, control, &mut Stub, &mut sink) {
+            error = Some(err);
+            break;
+        }
+    }
+    if error.is_none()
+        && let Err(err) = stream.finish(true, interrupted, &mut Stub, &mut sink)
+    {
+        error = Some(err);
+    }
+    let mut out = vec![
+        format!("reasoning {:?}", String::from_utf8_lossy(&reasoning)),
+        format!("content {:?}", String::from_utf8_lossy(&content)),
+        format!("tools {tools:?}"),
+    ];
+    out.extend(finals);
+    (out, error)
+}
+
+#[test]
+fn strict_reasoning_close_ignores_literal_close_tag_in_thinking() {
+    use crate::config::{ControlKind, ControlSpan};
+    use crate::parse::parse_with_controls;
+    use crate::quote::QuoteTracker;
+
+    let mut cfg = config(Initial::Reasoning, ToolChoice::Auto, false);
+    cfg.reasoning.strict_close = true;
+
+    let pieces: &[(&[u8], ControlKind)] = &[
+        (b"Discussing ", ControlKind::None),
+        (b"`<think>`/`</think>`", ControlKind::None),
+        (b" tokens in diff.", ControlKind::None),
+        (b"</think>", ControlKind::ReasoningClose),
+        (b"\nAnswer text.", ControlKind::None),
+        (b"</think>", ControlKind::ReasoningClose),
+        (b" More.", ControlKind::None),
+    ];
+    let (streamed, error) = run_controls(&cfg, pieces, false);
+    assert_eq!(error, None);
+    assert_eq!(streamed[0], r#"reasoning "Discussing `<think>`/`</think>` tokens in diff.""#);
+    assert_eq!(streamed[1], r#"content "Answer text. More.""#);
+
+    let mut raw = Vec::new();
+    let mut controls = Vec::new();
+    for &(bytes, kind) in pieces {
+        let begin = raw.len();
+        raw.extend_from_slice(bytes);
+        if kind != ControlKind::None {
+            controls.push(ControlSpan { begin, size: bytes.len(), kind });
+        }
+    }
+    let parsed = parse_with_controls(
+        &raw,
+        &cfg,
+        &controls,
+        false,
+        false,
+        false,
+        &mut QuoteTracker::default(),
+        &mut Stub,
+    )
+    .unwrap();
+    assert_eq!(parsed.reasoning, b"Discussing `<think>`/`</think>` tokens in diff.");
+    assert_eq!(parsed.text, b"Answer text. More.");
+}
+
+#[test]
+fn strict_tool_open_ignores_literal_marker_and_unclosed_backtick() {
+    use crate::config::{ControlKind, ControlSpan};
+    use crate::parse::parse_with_controls;
+    use crate::quote::QuoteTracker;
+
+    let mut cfg = config(Initial::Reasoning, ToolChoice::Auto, false);
+    cfg.reasoning.strict_close = true;
+    cfg.markup.strict_tool_open = true;
+
+    let pieces: &[(&[u8], ControlKind)] = &[
+        (b"Checking `</think>` and `<tool_call>`.", ControlKind::None),
+        (b"</think>", ControlKind::ReasoningClose),
+        (b"\nProse with unclosed backtick (`<tool_call> example.\n", ControlKind::None),
+        (b"<tool_call>", ControlKind::ToolOpen),
+        (br#"{"name":"weather","arguments":{"city":"Rome"}}</tool_call>"#, ControlKind::None),
+    ];
+    let (streamed, error) = run_controls(&cfg, pieces, false);
+    assert_eq!(error, None);
+    assert_eq!(streamed[0], r#"reasoning "Checking `</think>` and `<tool_call>`.""#);
+    assert_eq!(streamed[1], r#"content "Prose with unclosed backtick (`<tool_call> example.\n""#);
+    assert!(streamed.contains(&r#"final call 0 weather {"city":"Rome"}"#.to_string()));
+
+    let mut raw = Vec::new();
+    let mut controls = Vec::new();
+    for &(bytes, kind) in pieces {
+        let begin = raw.len();
+        raw.extend_from_slice(bytes);
+        if kind != ControlKind::None {
+            controls.push(ControlSpan { begin, size: bytes.len(), kind });
+        }
+    }
+    let parsed = parse_with_controls(
+        &raw,
+        &cfg,
+        &controls,
+        false,
+        false,
+        false,
+        &mut QuoteTracker::default(),
+        &mut Stub,
+    )
+    .unwrap();
+    assert_eq!(parsed.reasoning, b"Checking `</think>` and `<tool_call>`.");
+    assert_eq!(parsed.text, b"Prose with unclosed backtick (`<tool_call> example.\n");
+    assert_eq!(parsed.calls.len(), 1);
+    assert_eq!(parsed.calls[0].name, "weather");
 }

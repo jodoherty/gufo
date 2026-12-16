@@ -137,6 +137,12 @@ struct GenerationStream::Host {
       flags |= GUFO_GENERATION_BUFFERED;
     if (reasoning.repeats && !reasoning.open.empty())
       flags |= GUFO_GENERATION_REASONING_REPEATS;
+    if (setup.strict_reasoning_open)
+      flags |= GUFO_GENERATION_STRICT_REASONING_OPEN;
+    if (setup.strict_reasoning_close)
+      flags |= GUFO_GENERATION_STRICT_REASONING_CLOSE;
+    if (setup.strict_tool_open)
+      flags |= GUFO_GENERATION_STRICT_TOOL_OPEN;
     std::uint32_t mode = GUFO_GENERATION_MODE_PLAIN;
     if (setup.response_format)
       mode = GUFO_GENERATION_MODE_STRUCTURED;
@@ -351,11 +357,13 @@ GenerationStream::~GenerationStream() {
 }
 
 bool GenerationStream::Feed(std::string_view bytes,
-                            const GenerationEventFn& on_event) {
+                            const GenerationEventFn& on_event,
+                            GenerationControl control) {
   Events events{.on_event = on_event};
-  const auto status = gufo_generation_feed(
+  const auto status = gufo_generation_feed_control(
       handle_, reinterpret_cast<const std::uint8_t*>(bytes.data()),
-      bytes.size(), &Events::Receive, &events);
+      bytes.size(), static_cast<std::uint32_t>(control), &Events::Receive,
+      &events);
   return host_->Check(status, events);
 }
 
@@ -367,9 +375,9 @@ bool GenerationStream::Finish(bool enforce_required, bool interrupted,
   return host_->Check(status, events);
 }
 
-GeneratedText ParseGeneratedText(const GenerationSetup& setup,
-                                 std::string_view bytes,
-                                 bool enforce_required) {
+GeneratedText ParseGeneratedText(
+    const GenerationSetup& setup, std::string_view bytes, bool enforce_required,
+    std::span<const GenerationControlSpan> controls) {
   GenerationStream::Host host(setup);
   GeneratedText generated;
   const GenerationEventFn collect = [&](const GenerationEvent& event) {
@@ -393,10 +401,18 @@ GeneratedText ParseGeneratedText(const GenerationSetup& setup,
     }
     return true;
   };
+  std::vector<GufoGenerationControlSpan> raw_controls;
+  raw_controls.reserve(controls.size());
+  for (const auto& span : controls) {
+    raw_controls.push_back({.begin = span.begin,
+                            .size = span.size,
+                            .kind = static_cast<std::uint32_t>(span.kind)});
+  }
   Events events{.on_event = collect};
-  const auto status = gufo_generation_parse(
+  const auto status = gufo_generation_parse_controls(
       &host.config, reinterpret_cast<const std::uint8_t*>(bytes.data()),
-      bytes.size(), enforce_required, &Events::Receive, &events);
+      bytes.size(), raw_controls.data(), raw_controls.size(), enforce_required,
+      &Events::Receive, &events);
   if (!host.Check(status, events))
     throw std::logic_error("generation parser stopped");
   return generated;

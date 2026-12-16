@@ -4,10 +4,14 @@
 //! mode at the first call marker.
 
 use super::utf8::Decoder;
-use crate::config::{Config, Error, Initial, Mode};
+use crate::config::{
+    Config, ControlKind, ControlSpan, Error, Initial, Mode, find_marker, has_control_at,
+};
 use crate::events::{Event, Sink, Span};
 use crate::framing::{HeadScan, content_before, hold};
-use crate::markers::{earliest, held_prefix, is_prefix, reasoning_tool};
+use crate::markers::{
+    earliest_with_controls, held_prefix_with_controls, is_prefix, reasoning_tool_with_controls,
+};
 use crate::parse::append_spans;
 use crate::quote::{Provisional, QuoteTracker};
 use crate::reasoning::after_separator;
@@ -81,6 +85,7 @@ fn append(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
 pub struct Filter {
     decoder: Decoder,
     raw: Vec<u8>,
+    controls: Vec<ControlSpan>,
     pending: Vec<u8>,
     hidden: Vec<u8>,
     state: State,
@@ -144,6 +149,7 @@ impl Filter {
         let mut filter = Self {
             decoder: Decoder::default(),
             raw: Vec::new(),
+            controls: Vec::new(),
             pending: Vec::new(),
             hidden: Vec::new(),
             state: State::Initial,
@@ -193,6 +199,11 @@ impl Filter {
     /// The decoded response so far.
     pub fn raw(&self) -> &[u8] {
         &self.raw
+    }
+
+    /// Control-token spans recorded in `raw` so far.
+    pub fn controls(&self) -> &[ControlSpan] {
+        &self.controls
     }
 
     pub fn in_tools(&self) -> bool {
@@ -276,14 +287,23 @@ impl Filter {
     }
 
     /// The earliest call marker in `pending` outside quoted prose, as
-    /// `earliest` finds it, searching each byte once.
-    fn earliest_marker(&mut self, markers: &[Vec<u8>]) -> usize {
+    /// `earliest_with_controls` finds it, searching each byte once.
+    fn earliest_marker(&mut self, config: &Config, markers: &[Vec<u8>]) -> usize {
         let from = self.pending_offset().max(self.scanned.markers);
         #[cfg(test)]
         {
             self.searched += self.raw.len() - from;
         }
-        let found = earliest(&self.raw, markers, &self.quotes, from);
+        let found = earliest_with_controls(
+            &self.raw,
+            0,
+            markers,
+            &self.quotes,
+            from,
+            config.markup.strict_tool_open,
+            &config.markup.qwen_open,
+            &self.controls,
+        );
         if found == NPOS {
             // A marker inside a span that only the last bytes close can
             // still turn out unquoted.
@@ -294,16 +314,28 @@ impl Filter {
     }
 
     /// Where `pending` opens a later thought, or NPOS.
-    fn later_thought(&mut self, open: &[u8]) -> usize {
+    fn later_thought(&mut self, config: &Config, open: &[u8]) -> usize {
         let offset = self.pending_offset();
         let from = offset.max(self.scanned.thought);
         #[cfg(test)]
         {
             self.searched += self.raw.len() - from;
         }
-        let found = find(&self.raw, open, from);
+        let found = find_marker(
+            &self.raw,
+            0,
+            from,
+            open,
+            config.reasoning.strict_open,
+            ControlKind::ReasoningOpen,
+            &self.controls,
+        );
         if found == NPOS {
-            let from = (self.raw.len() + 1).saturating_sub(open.len());
+            let from = if config.reasoning.strict_open {
+                self.raw.len()
+            } else {
+                (self.raw.len() + 1).saturating_sub(open.len())
+            };
             self.scanned.thought = self.scanned.thought.max(from);
             return NPOS;
         }
@@ -343,9 +375,28 @@ impl Filter {
         config: &Config,
         sink: &mut dyn Sink,
     ) -> Result<(), Error> {
+        self.push_control(bytes, ControlKind::None, last, config, sink)
+    }
+
+    pub fn push_control(
+        &mut self,
+        bytes: &[u8],
+        control: ControlKind,
+        last: bool,
+        config: &Config,
+        sink: &mut dyn Sink,
+    ) -> Result<(), Error> {
         let start = self.raw.len();
         self.decoder.push(bytes, last, &mut self.raw)?;
         self.ended = last;
+        if control != ControlKind::None && self.raw.len() > start {
+            self.controls.try_reserve(1)?;
+            self.controls.push(ControlSpan {
+                begin: start,
+                size: self.raw.len() - start,
+                kind: control,
+            });
+        }
         let piece = &self.raw[start..];
         self.quotes.append(piece);
         if self.tool_mode {
@@ -363,10 +414,22 @@ impl Filter {
             // A prompt-opened reasoning phase may still emit its opening tag.
             // Match the buffered parser without exposing a split opener as
             // thought.
-            if !last && open.starts_with(&self.pending) && self.pending.len() < open.len() {
+            if !config.reasoning.strict_open
+                && !last
+                && open.starts_with(&self.pending)
+                && self.pending.len() < open.len()
+            {
                 return Ok(());
             }
-            if self.pending.starts_with(open) {
+            if !open.is_empty()
+                && self.pending.starts_with(open)
+                && (!config.reasoning.strict_open
+                    || has_control_at(
+                        &self.controls,
+                        self.pending_offset(),
+                        ControlKind::ReasoningOpen,
+                    ))
+            {
                 self.pending.drain(..open.len());
             }
             self.reasoning_start = false;
@@ -445,14 +508,20 @@ impl Filter {
             if view.is_empty() {
                 return Ok(false);
             }
-            if !open.is_empty() && open.starts_with(view) {
+            let open_ok = !config.reasoning.strict_open
+                || has_control_at(
+                    &self.controls,
+                    self.pending_offset() + skipped,
+                    ControlKind::ReasoningOpen,
+                );
+            if !config.reasoning.strict_open && !open.is_empty() && open.starts_with(view) {
                 if view == open.as_slice() {
                     self.state = State::Thinking;
                     self.pending.clear();
                 }
                 return Ok(false);
             }
-            if !open.is_empty() && view.starts_with(open) {
+            if !open.is_empty() && view.starts_with(open) && open_ok {
                 // A buffered result arrives as one piece: the opening tag
                 // together with the reasoning after it.
                 self.state = State::Thinking;
@@ -464,8 +533,20 @@ impl Filter {
 
         if self.state == State::Thinking {
             let offset = self.pending_offset();
-            let mut think_found = find(&self.raw, close, offset);
-            if think_found != NPOS && self.recognize_tools && self.undecided_before(think_found) {
+            let mut think_found = find_marker(
+                &self.raw,
+                0,
+                offset,
+                close,
+                config.reasoning.strict_close,
+                ControlKind::ReasoningClose,
+                &self.controls,
+            );
+            if think_found != NPOS
+                && self.recognize_tools
+                && !config.reasoning.strict_close
+                && self.undecided_before(think_found)
+            {
                 think_found = NPOS;
             }
             let end_pos = if think_found == NPOS { NPOS } else { think_found - offset };
@@ -474,9 +555,27 @@ impl Filter {
             let found = if !self.recognize_tools {
                 NPOS
             } else if self.raw_content {
-                reasoning_tool(&self.raw, thinking_markers, &self.quotes, offset)
+                reasoning_tool_with_controls(
+                    &self.raw,
+                    0,
+                    thinking_markers,
+                    &self.quotes,
+                    offset,
+                    markup.strict_tool_open,
+                    &markup.qwen_open,
+                    &self.controls,
+                )
             } else {
-                earliest(&self.raw, thinking_markers, &self.quotes, offset)
+                earliest_with_controls(
+                    &self.raw,
+                    0,
+                    thinking_markers,
+                    &self.quotes,
+                    offset,
+                    markup.strict_tool_open,
+                    &markup.qwen_open,
+                    &self.controls,
+                )
             };
             let marker = if found == NPOS { NPOS } else { found - offset };
             if marker < end_pos {
@@ -500,7 +599,14 @@ impl Filter {
                 self.trim_reasoning_separator = true;
             } else {
                 let mut held = if self.recognize_tools {
-                    held_prefix(&self.raw, self.raw.len(), thinking_markers, &self.quotes)
+                    held_prefix_with_controls(
+                        &self.raw,
+                        self.raw.len(),
+                        thinking_markers,
+                        &self.quotes,
+                        markup.strict_tool_open,
+                        &markup.qwen_open,
+                    )
                 } else {
                     0
                 };
@@ -508,10 +614,12 @@ impl Filter {
                 if self.recognize_tools {
                     held = held.max(self.provisional_hold());
                 }
-                for len in (1..=self.pending.len().min(close.len().saturating_sub(1))).rev() {
-                    if close.starts_with(&self.pending[self.pending.len() - len..]) {
-                        held = held.max(len);
-                        break;
+                if !config.reasoning.strict_close {
+                    for len in (1..=self.pending.len().min(close.len().saturating_sub(1))).rev() {
+                        if close.starts_with(&self.pending[self.pending.len() - len..]) {
+                            held = held.max(len);
+                            break;
+                        }
                     }
                 }
                 let ready = self.pending.len() - held;
@@ -533,17 +641,71 @@ impl Filter {
                 self.pending.drain(..self.pending.len() - content);
                 self.trim_reasoning_separator = false;
             }
+            if config.reasoning.strict_close && !close.is_empty() && !self.pending.is_empty() {
+                let offset = self.pending_offset();
+                let dup = find_marker(
+                    &self.raw,
+                    0,
+                    offset,
+                    close,
+                    true,
+                    ControlKind::ReasoningClose,
+                    &self.controls,
+                );
+                if dup != NPOS {
+                    let rel = dup - offset;
+                    if rel == 0 {
+                        self.pending.drain(..close.len());
+                        return Ok(!self.pending.is_empty());
+                    }
+                }
+            }
             if self.raw_content {
                 return self.structured_content(config, sink);
             }
             let offset = self.pending_offset();
-            let found =
-                if self.recognize_tools { self.earliest_marker(&markup.markers) } else { NPOS };
+            let found = if self.recognize_tools {
+                self.earliest_marker(config, &markup.markers)
+            } else {
+                NPOS
+            };
             let marker = if found == NPOS { NPOS } else { found - offset };
             let repeats = config.reasoning.repeats && !open.is_empty();
-            let mut thought = if repeats { self.later_thought(open) } else { NPOS };
-            if thought != NPOS && self.recognize_tools && self.undecided_before(offset + thought) {
+            let mut thought = if repeats { self.later_thought(config, open) } else { NPOS };
+            if thought != NPOS
+                && self.recognize_tools
+                && !config.reasoning.strict_open
+                && self.undecided_before(offset + thought)
+            {
                 thought = NPOS;
+            }
+            if config.reasoning.strict_close && !close.is_empty() {
+                let dup = find_marker(
+                    &self.raw,
+                    0,
+                    offset,
+                    close,
+                    true,
+                    ControlKind::ReasoningClose,
+                    &self.controls,
+                );
+                if dup != NPOS {
+                    let dup_rel = dup - offset;
+                    if (marker == NPOS || dup_rel < marker)
+                        && (thought == NPOS || dup_rel < thought)
+                    {
+                        if dup_rel > 0 {
+                            self.emitted.emit(
+                                sink,
+                                &self.pending[..dup_rel],
+                                false,
+                                Some(offset),
+                            )?;
+                        }
+                        self.pending.drain(..dup_rel + close.len());
+                        return Ok(!self.pending.is_empty());
+                    }
+                }
             }
             if thought != NPOS && (marker == NPOS || thought < marker) {
                 // A later thought: the content before it, then reasoning.
@@ -593,16 +755,23 @@ impl Filter {
                 return Ok(false);
             }
             let held = if self.recognize_tools {
-                held_prefix(&self.raw, self.raw.len(), &markup.markers, &self.quotes)
-                    .max(self.envelope_hold(config))
-                    .min(self.pending.len())
-                    .max(self.provisional_hold())
+                held_prefix_with_controls(
+                    &self.raw,
+                    self.raw.len(),
+                    &markup.markers,
+                    &self.quotes,
+                    markup.strict_tool_open,
+                    &markup.qwen_open,
+                )
+                .max(self.envelope_hold(config))
+                .min(self.pending.len())
+                .max(self.provisional_hold())
             } else {
                 0
             };
             // Hold an unfinished opener of a later thought.
             let mut held = held;
-            if repeats {
+            if repeats && !config.reasoning.strict_open {
                 for len in (1..=self.pending.len().min(open.len() - 1)).rev() {
                     if open.starts_with(&self.pending[self.pending.len() - len..]) {
                         held = held.max(len);
@@ -626,12 +795,15 @@ impl Filter {
         let markers = &markup.markers;
         if self.tool_only {
             let offset = self.pending_offset();
-            let found = self.earliest_marker(markers);
+            let found = self.earliest_marker(config, markers);
             let start = if found == NPOS { NPOS } else { found - offset };
             let open = &config.reasoning.open;
             let repeats = config.reasoning.repeats && !open.is_empty();
-            let mut thought = if repeats { self.later_thought(open) } else { NPOS };
-            if thought != NPOS && self.undecided_before(offset + thought) {
+            let mut thought = if repeats { self.later_thought(config, open) } else { NPOS };
+            if thought != NPOS
+                && !config.reasoning.strict_open
+                && self.undecided_before(offset + thought)
+            {
                 thought = NPOS;
             }
             if thought != NPOS && (start == NPOS || thought < start) {
@@ -672,11 +844,18 @@ impl Filter {
                 self.tool_mode = true;
                 return Ok(false);
             }
-            let held = held_prefix(&self.raw, self.raw.len(), markers, &self.quotes)
-                .max(self.envelope_hold(config))
-                .min(self.pending.len());
+            let held = held_prefix_with_controls(
+                &self.raw,
+                self.raw.len(),
+                markers,
+                &self.quotes,
+                markup.strict_tool_open,
+                &markup.qwen_open,
+            )
+            .max(self.envelope_hold(config))
+            .min(self.pending.len());
             let mut held = held.max(self.provisional_extent(config));
-            if repeats {
+            if repeats && !config.reasoning.strict_open {
                 for len in (1..=self.pending.len().min(open.len() - 1)).rev() {
                     if open.starts_with(&self.pending[self.pending.len() - len..]) {
                         held = held.max(len);
@@ -697,15 +876,24 @@ impl Filter {
         }
         if !self.structured_started {
             let content = trim(&self.pending);
+            let content_base = self.pending_offset() + offset_in(&self.pending, content);
             // Positions in `content` are read against the response's quote
             // state, as the C++ filter read them.
-            if content.is_empty()
-                || (is_prefix(content, markers) && earliest(content, markers, &self.quotes, 0) != 0)
-            {
+            let first = earliest_with_controls(
+                content,
+                content_base,
+                markers,
+                &self.quotes,
+                0,
+                markup.strict_tool_open,
+                &markup.qwen_open,
+                &self.controls,
+            );
+            if content.is_empty() || (is_prefix(content, markers) && first != 0) {
                 return Ok(false);
             }
             self.structured_started = true;
-            if earliest(content, markers, &self.quotes, 0) == 0 {
+            if first == 0 {
                 self.tool_mode = true;
                 self.hidden = std::mem::take(&mut self.pending);
                 return Ok(false);

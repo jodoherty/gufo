@@ -3,6 +3,68 @@
 
 use gufo_json::{Limits, Value, parse_value};
 
+/// Control token classification for a piece/span in the raw decoded stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControlKind {
+    #[default]
+    None,
+    ReasoningOpen,
+    ReasoningClose,
+    ToolOpen,
+}
+
+/// A single control token's byte range `[begin, begin + size)` in the raw
+/// decoded response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlSpan {
+    pub begin: usize,
+    pub size: usize,
+    pub kind: ControlKind,
+}
+
+/// Returns whether `[abs_pos, ...)` is a control token of `kind` in `controls`
+/// (sorted by `begin`).
+pub fn has_control_at(controls: &[ControlSpan], abs_pos: usize, kind: ControlKind) -> bool {
+    let idx = controls.partition_point(|span| span.begin < abs_pos);
+    controls[idx..].iter().take_while(|span| span.begin == abs_pos).any(|span| span.kind == kind)
+}
+
+/// Earliest offset in `slice` (which starts at `base_offset` in the raw
+/// response) at or after `from` that matches `pattern`. When `strict` is true,
+/// only spans tagged with `kind` in `controls` match.
+pub fn find_marker(
+    slice: &[u8],
+    base_offset: usize,
+    from: usize,
+    pattern: &[u8],
+    strict: bool,
+    kind: ControlKind,
+    controls: &[ControlSpan],
+) -> usize {
+    use crate::text::{NPOS, find};
+    if pattern.is_empty() || from > slice.len() {
+        return NPOS;
+    }
+    if !strict {
+        return find(slice, pattern, from);
+    }
+    let abs_from = base_offset + from;
+    let abs_end = base_offset + slice.len();
+    let idx = controls.partition_point(|span| span.begin < abs_from);
+    for span in &controls[idx..] {
+        if span.begin >= abs_end {
+            break;
+        }
+        if span.kind == kind {
+            let rel = span.begin - base_offset;
+            if slice[rel..].starts_with(pattern) {
+                return rel;
+            }
+        }
+    }
+    NPOS
+}
+
 /// What the prompt left open when generation started
 /// (`ext::InitialOutputState`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +120,8 @@ pub struct Markup {
     pub reasoning_separator: Vec<u8>,
     /// The Qwen call opener (`QwenToolSyntax::kCallOpen`).
     pub qwen_open: Vec<u8>,
+    /// `qwen_open` only matches spans tagged `ControlKind::ToolOpen`.
+    pub strict_tool_open: bool,
     pub envelope: Envelope,
 }
 
@@ -70,6 +134,10 @@ pub struct Reasoning {
     /// models that write a turn as a list of blocks do. Their text joins the
     /// reasoning, and the content around them joins the content.
     pub repeats: bool,
+    /// `open` only matches spans tagged `ControlKind::ReasoningOpen`.
+    pub strict_open: bool,
+    /// `close` only matches spans tagged `ControlKind::ReasoningClose`.
+    pub strict_close: bool,
 }
 
 /// A declared tool and its parameter schema, parsed once.
