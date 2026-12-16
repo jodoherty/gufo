@@ -2826,6 +2826,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     return base;
   };
   const auto prose = plain_answer && !forbid_calls ? text(calls) : UINT32_MAX;
+  if (prose != UINT32_MAX && marker.size() >= 2) {
+    grammar->tool_open_marker_ = std::string(marker);
+    grammar->prose_base_ = prose;
+    grammar->prose_enter_ = prose + 1;
+  }
   if (forbid_calls) {
     // Text whose automaton never completes the marker; a complete
     // `forbid_end` ends it. The states are the proper prefixes of both

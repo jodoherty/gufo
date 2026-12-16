@@ -93,7 +93,9 @@ JsonConstraint::State JsonConstraint::Advance(const State& state,
 
 JsonConstraint::State JsonConstraint::Advance(const State& state,
                                               unsigned char byte,
-                                              bool control) const {
+                                              bool control,
+                                              bool strict_close,
+                                              bool strict_tool) const {
   State next;
   for (const auto& stack : state) {
     if (stack.symbols.empty())
@@ -106,7 +108,8 @@ JsonConstraint::State JsonConstraint::Advance(const State& state,
       if (!lexeme->AllowsByte(byte))
         continue;
       auto lexeme_state = stack.lexeme;
-      const auto result = lexeme->Advance(lexeme_state, byte);
+      const auto result = lexeme->AdvanceControl(lexeme_state, byte, control,
+                                                 strict_close, strict_tool);
       if (!result.prefix && !result.complete)
         continue;
       Stack candidate{stack.symbols, std::move(lexeme_state),
@@ -120,7 +123,14 @@ JsonConstraint::State JsonConstraint::Advance(const State& state,
       next.push_back(std::move(candidate));
     } else if (classes_.at(symbol & kSymbolMask).test(byte)) {
       next.push_back(stack);
-      next.back().symbols.pop_back();
+      auto& symbols = next.back().symbols;
+      symbols.pop_back();
+      if (!control && !symbols.empty()) {
+        if (strict_close && symbols.back() == reasoning_close_enter_)
+          symbols.back() = reasoning_close_base_;
+        else if (strict_tool && symbols.back() == prose_enter_)
+          symbols.back() = prose_base_;
+      }
     }
   }
   return Expand(std::move(next));
@@ -280,6 +290,8 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
   // Numeric predicates retain their scalar text; strings use compact lexer/DFA
   // states. Walk numeric branches with depth-bounded scratch rather than
   // allocating a 256-way transition table for every vocabulary prefix.
+  const bool strict_close = StrictClose(grammar);
+  const bool strict_tool = StrictTool(grammar);
   auto direct = [&](auto&& self, std::uint32_t node,
                     const JsonConstraint::State& current) -> void {
     if (++work > kMaxWork)
@@ -289,7 +301,8 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
       mask[token] = 1;
     for (auto child = trie_[node].child; child != UINT32_MAX;
          child = trie_[child].sibling) {
-      auto next = grammar.Advance(current, trie_[child].byte);
+      auto next = grammar.Advance(current, trie_[child].byte, false,
+                                  strict_close, strict_tool);
       if (!next.empty())
         self(self, child, next);
     }
@@ -310,7 +323,8 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
       const auto byte = trie_[child].byte;
       auto& transition = states[current].next[byte];
       if (transition == UINT32_MAX) {
-        auto next = grammar.Advance(states[current].state, byte);
+        auto next = grammar.Advance(states[current].state, byte, false,
+                                    strict_close, strict_tool);
         if (next.empty()) {
           transition = kRejected;
           continue;
@@ -352,9 +366,12 @@ JsonConstraint::State ConstraintVocabulary::Accept(
     return state;
   if (piece.stop || piece.text.empty())
     throw ConstraintRuntimeError("invalid token accepted by JSON constraint");
+  const bool strict_close = StrictClose(grammar);
+  const bool strict_tool = StrictTool(grammar);
   auto next = state;
   for (unsigned char byte : piece.text)
-    next = grammar.Advance(next, byte, piece.control);
+    next =
+        grammar.Advance(next, byte, piece.control, strict_close, strict_tool);
   if (next.empty())
     throw ConstraintRuntimeError("invalid token accepted by JSON constraint");
   return next;
@@ -372,9 +389,12 @@ bool ConstraintVocabulary::Allows(const JsonConstraint& grammar,
     return grammar.automatic_tools_ && grammar.Complete(state);
   if (piece.control && !grammar.AllowsControl(state))
     return false;
+  const bool strict_close = StrictClose(grammar);
+  const bool strict_tool = StrictTool(grammar);
   auto next = state;
   for (const unsigned char byte : piece.text) {
-    next = grammar.Advance(next, byte, piece.control);
+    next =
+        grammar.Advance(next, byte, piece.control, strict_close, strict_tool);
     if (next.empty())
       return false;
   }

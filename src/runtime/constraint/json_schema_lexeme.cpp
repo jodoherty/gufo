@@ -562,6 +562,10 @@ public:
     return result;
   }
   Match Advance(std::string& encoded, unsigned char byte) const override {
+    return AdvanceControl(encoded, byte, false, false, false);
+  }
+  Match AdvanceControl(std::string& encoded, unsigned char byte, bool control,
+                       bool strict_close, bool strict_tool) const override {
     Scan state{};
     if (!encoded.empty())
       std::memcpy(&state, encoded.data(), sizeof(state));
@@ -615,11 +619,14 @@ public:
       return std::uint32_t{0};
     };
     state.explicit_prefix =
-        advance(state.explicit_prefix, close_, close_failure_);
-    state.tool_prefix =
-        state.inline_quote || state.fence
+        (strict_close && !control)
             ? 0
-            : advance(state.tool_prefix, tool_prefix_, tool_failure_);
+            : advance(state.explicit_prefix, close_, close_failure_);
+    state.tool_prefix =
+        (strict_tool && !control && state.tool_prefix == 0) ? 0
+        : (control || (!state.inline_quote && !state.fence))
+            ? advance(state.tool_prefix, tool_prefix_, tool_failure_)
+            : 0;
     if (state.explicit_prefix == close_.size())
       return {false, end_ == ReasoningEnd::kExplicit};
     if (state.tool_prefix == tool_prefix_.size())

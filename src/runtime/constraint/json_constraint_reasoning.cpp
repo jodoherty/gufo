@@ -44,6 +44,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
       return found->second;
   }
   auto grammar = std::shared_ptr<JsonConstraint>(new JsonConstraint(*answer));
+  grammar->reasoning_close_ = std::string(close);
   grammar->reasoning_rules_ = static_cast<std::uint32_t>(answer->rules_.size());
   grammar->reasoning_lexemes_ =
       static_cast<std::uint32_t>(answer->lexemes_.size());
@@ -94,6 +95,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
                  ? answer->root_
                  : base + static_cast<std::uint32_t>(matched)});
       }
+    }
+    if (close.size() >= 2) {
+      grammar->reasoning_close_base_ = base;
+      grammar->reasoning_close_enter_ = base + 1;
     }
     grammar->root_ = base;
   }

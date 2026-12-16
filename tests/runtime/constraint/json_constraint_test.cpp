@@ -1568,4 +1568,60 @@ TEST_CASE("TestControlTokensExcludedFromData") {
   assert(vocab.Allowed(*tool_grammar, tstate)[kToolClose] == 1);
   tstate = vocab.Accept(*tool_grammar, tstate, kToolClose);
   assert(tool_grammar->Complete(tstate));
+
+  // 4. Literal BPE </think> and <tool_call> mentions in reasoning or prose must
+  // not exit reasoning or hijack into a tool call when the vocabulary has
+  // control tokens for those delimiters.
+  auto accept_bpe = [&](const JsonConstraint& grammar,
+                        JsonConstraint::State cur,
+                        std::initializer_list<std::uint32_t> toks) {
+    for (const auto tok : toks) {
+      assert(!pieces[tok].control);
+      assert(vocab.Allows(grammar, cur, tok));
+      cur = vocab.Accept(grammar, cur, tok);
+    }
+    return cur;
+  };
+  // 4a. Pure JSON + WithReasoning (byte-level close automaton).
+  auto rjson = reasoning_grammar->Start();
+  rjson = vocab.Accept(*reasoning_grammar, rjson, kThinkOpen);
+  // Literal BPE "</think>" stays in reasoning, so "ok" is still allowed (not
+  // rejected by the JSON object grammar) and the real </think> control token
+  // still closes reasoning.
+  rjson = accept_bpe(*reasoning_grammar, rjson, {4, 5, 6, 9});
+  assert(vocab.Allows(*reasoning_grammar, rjson, 20));  // "ok"
+  rjson = vocab.Accept(*reasoning_grammar, rjson, 20);
+  assert(vocab.Allows(*reasoning_grammar, rjson, kThinkClose));
+  rjson = vocab.Accept(*reasoning_grammar, rjson, kThinkClose);
+  assert(
+      !vocab.Allows(*reasoning_grammar, rjson, 20));    // Now in JSON: '{' only
+  assert(vocab.Allows(*reasoning_grammar, rjson, 10));  // '{'
+
+  // 4b. WithReasoning + WithTools (tool_choice=auto, Qwen): reproduces the
+  // literal `</think>` + `<tool_call>\n<function=emit>` thinking mention.
+  const auto auto_tools = JsonConstraint::WithTools(
+      nullptr, {{"emit", arg_grammar}}, /*required=*/false, /*parallel=*/false,
+      JsonConstraint::ToolFormat::kQwen);
+  const auto think_tools =
+      JsonConstraint::WithReasoning(auto_tools, "</think>");
+  auto rt = think_tools->Start();
+  // Literal BPE "</think>" followed by literal BPE
+  // "<tool_call>\n<function=emit>".
+  rt = accept_bpe(*think_tools, rt, {4, 5, 6, 9});
+  rt = accept_bpe(*think_tools, rt, {4, 7, 8, 9, 15, 4, 16, 17, 18, 9, 15});
+  // Must still be in reasoning: real </think> control token is still allowed!
+  assert(vocab.Allows(*think_tools, rt, kThinkClose));
+  assert(vocab.Allowed(*think_tools, rt)[kThinkClose] == 1);
+  rt = vocab.Accept(*think_tools, rt, kThinkClose);
+  // Now in prose: literal BPE "<tool_call>\n" stays in prose (does not force
+  // `<function=emit>`), so arbitrary text "ok" and stop remain allowed.
+  rt = accept_bpe(*think_tools, rt, {4, 7, 8, 9, 15});
+  assert(vocab.Allows(*think_tools, rt, 20));     // "ok"
+  assert(vocab.Allows(*think_tools, rt, kStop));  // prose can still stop
+  // Real <tool_call> control token + "\n" enters the constrained tool call.
+  assert(vocab.Allows(*think_tools, rt, kToolOpen));
+  rt = vocab.Accept(*think_tools, rt, kToolOpen);
+  rt = vocab.Accept(*think_tools, rt, 15);      // "\n"
+  assert(!vocab.Allows(*think_tools, rt, 20));  // Now constrained to <function=
+  assert(vocab.Allows(*think_tools, rt, kLt));  // '<'
 }

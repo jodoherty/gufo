@@ -18,6 +18,35 @@ bool JsonConstraint::AllowsControl(const State& state) const {
   });
 }
 
+bool ConstraintVocabulary::StrictClose(
+    const JsonConstraint& grammar) const noexcept {
+  if (grammar.reasoning_close_.empty() || control_tokens_.empty())
+    return false;
+  for (const auto token : control_tokens_) {
+    if (pieces_[token].text == grammar.reasoning_close_)
+      return true;
+  }
+  return false;
+}
+
+bool ConstraintVocabulary::StrictTool(
+    const JsonConstraint& grammar) const noexcept {
+  if (control_tokens_.empty())
+    return false;
+  const auto has_prefix = [&](std::string_view marker) {
+    if (marker.empty())
+      return false;
+    for (const auto token : control_tokens_) {
+      const auto& text = pieces_[token].text;
+      if (text.size() >= 2 && marker.starts_with(text))
+        return true;
+    }
+    return false;
+  };
+  return has_prefix(grammar.tool_open_marker_) ||
+         has_prefix(grammar.reasoning_tool_prefix_);
+}
+
 std::string JsonConstraint::ForcedPrefix(const State& state,
                                          std::size_t max_bytes,
                                          const WhitespaceStyle* style,

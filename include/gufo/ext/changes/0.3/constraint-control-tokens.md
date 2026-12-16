@@ -8,5 +8,12 @@ control tokens from JSON and tool-argument data positions while admitting them
 at structural framing and reasoning positions (`WithReasoning`, `WithTools`,
 `WithoutTools`).
 
+`sampling::JsonSchemaLexeme` (`src/runtime/constraint/json_schema_lexeme.hpp`)
+adds virtual `AdvanceControl` (defaulting to `Advance`) so reasoning and
+prose-to-tool transitions only fire on control tokens when the vocabulary
+supplies them, preventing literal BPE `</think>` or `<tool_call>` mentions
+from desynchronizing the grammar from strict control-token response parsing.
+
 Migration: none required. Existing `ConstraintVocabulary::Piece{text, stop}`
-initializers default `control` to `false`.
+initializers default `control` to `false`, and existing `JsonSchemaLexeme`
+subclasses inherit the default `AdvanceControl`.
