@@ -641,7 +641,11 @@ impl Filter {
                 self.pending.drain(..self.pending.len() - content);
                 self.trim_reasoning_separator = false;
             }
-            if config.reasoning.strict_close && !close.is_empty() && !self.pending.is_empty() {
+            if config.reasoning.strict_close
+                && (!self.raw_content || self.tool_only)
+                && !close.is_empty()
+                && !self.pending.is_empty()
+            {
                 let offset = self.pending_offset();
                 let dup = find_marker(
                     &self.raw,

@@ -465,7 +465,8 @@ public:
         model_->tokenizer().GetVocabSize(), [this](std::uint32_t id) {
           const auto& tokenizer = model_->tokenizer();
           return sampling::ConstraintVocabulary::Piece{
-              tokenizer.DecodeTokenCopy(id), tokenizer.IsStopToken(id)};
+              tokenizer.DecodeTokenCopy(id), tokenizer.IsStopToken(id),
+              tokenizer.IsSpecialToken(id)};
         });
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {

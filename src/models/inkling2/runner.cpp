@@ -671,7 +671,8 @@ public:
         static_cast<std::uint32_t>(tok_->VocabSize()),
         [this](std::uint32_t id) {
           return sampling::ConstraintVocabulary::Piece{
-              std::string(tok_->TokenBytes(id)), tok_->IsStop(id)};
+              std::string(tok_->TokenBytes(id)), tok_->IsStop(id),
+              tok_->IsSpecial(id)};
         });
   }
   [[nodiscard]] std::string ToolDialectId() const override {

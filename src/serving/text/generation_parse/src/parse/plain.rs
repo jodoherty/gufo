@@ -121,9 +121,8 @@ pub(crate) fn recover_tool_close_calls(
         if ends_at_control_close {
             // Trim the call markup out of `parsed.text` or `parsed.reasoning`.
             if !parsed.text.is_empty() {
-                if let Some(rel) = find(&parsed.text, open, 0).checked_sub(0)
-                    && rel != NPOS
-                {
+                let rel = find(&parsed.text, open, 0);
+                if rel != NPOS {
                     let old_spans = std::mem::take(&mut parsed.spans);
                     append_spans(&mut parsed.spans, &old_spans, 0, rel);
                     parsed.text.truncate(rel);
@@ -131,8 +130,7 @@ pub(crate) fn recover_tool_close_calls(
             } else if !parsed.reasoning.is_empty() {
                 let rel = find(&parsed.reasoning, open, 0);
                 if rel != NPOS {
-                    let trimmed = trim(&parsed.reasoning[..rel]).to_vec();
-                    parsed.reasoning = trimmed;
+                    parsed.reasoning = copy(trim(&parsed.reasoning[..rel]))?;
                 }
             }
             parsed.calls = calls;

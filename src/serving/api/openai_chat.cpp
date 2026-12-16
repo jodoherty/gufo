@@ -950,9 +950,11 @@ HttpResponse CreateCompatibilityResponse(
     // A buffered response reads the whole text at the end, so only the
     // final parse produces its calls.
     const bool streaming_pieces = static_cast<bool>(writer) || observe;
-    GenerationStream parser(ParseSetup(
-        chat, initial, reasoning, markup, controls,
-        streaming_pieces && strict_controls, observe, !streaming_pieces));
+    std::optional<GenerationStream> parser;
+    if (streaming_pieces) {
+      parser.emplace(ParseSetup(chat, initial, reasoning, markup, controls,
+                                strict_controls, observe, false));
+    }
     const auto on_event = [&](const GenerationEvent& event) {
       using Kind = GenerationEvent::Kind;
       bool connected = true;
@@ -1000,7 +1002,7 @@ HttpResponse CreateCompatibilityResponse(
                               ? ClassifyControlToken(piece.token_id, controls)
                               : GenerationControl::kNone;
                       return begin() &&
-                             parser.Feed(piece.text, on_event, control);
+                             parser->Feed(piece.text, on_event, control);
                     },
                     on_progress, begin)
               : generation->Wait();
@@ -1018,13 +1020,38 @@ HttpResponse CreateCompatibilityResponse(
         return {};
       if (!begin())
         return {};
-      if (!writer && !observe && !parser.Feed(result.text, on_event))
-        return {};
+      if (!streaming_pieces) {
+        const bool buffered_strict =
+            strict_controls && result.piece_ends.size() == result.tokens.size();
+        parser.emplace(ParseSetup(chat, initial, reasoning, markup, controls,
+                                  buffered_strict, false, true));
+        if (buffered_strict) {
+          std::size_t cursor = 0;
+          for (const auto& span : BuildControlSpans(result, controls)) {
+            if (span.begin > cursor &&
+                !parser->Feed(std::string_view(result.text)
+                                  .substr(cursor, span.begin - cursor),
+                              on_event))
+              return {};
+            if (!parser->Feed(
+                    std::string_view(result.text).substr(span.begin, span.size),
+                    on_event, span.kind))
+              return {};
+            cursor = span.begin + span.size;
+          }
+          if (cursor < result.text.size() &&
+              !parser->Feed(std::string_view(result.text).substr(cursor),
+                            on_event))
+            return {};
+        } else if (!parser->Feed(result.text, on_event)) {
+          return {};
+        }
+      }
       if (probabilities)
         probabilities->Push(TokenPiece(""), true);
       const bool interrupted =
           result.finish_reason != TextGenerationBackend::FinishReason::kStop;
-      if (!parser.Finish(!interrupted, interrupted, on_event)) {
+      if (!parser->Finish(!interrupted, interrupted, on_event)) {
         generation->Cancel();
         return {};
       }
