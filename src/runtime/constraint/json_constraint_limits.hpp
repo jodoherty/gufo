@@ -10,7 +10,10 @@ namespace gufo::sampling::detail {
 constexpr std::uint32_t kTerminal = 1U << 31;
 constexpr std::uint32_t kLexeme = 1U << 30;
 constexpr std::uint32_t kArguments = 1U << 29;
+constexpr std::uint32_t kControl = 1U << 28;
 constexpr std::uint32_t kLeaf = kTerminal | kLexeme;
+constexpr std::uint32_t kSymbolMask =
+    ~(kTerminal | kLexeme | kArguments | kControl);
 // Matcher bounds, shared with the compiler's state checks.
 constexpr std::size_t kMaxStates = 8192;
 constexpr std::size_t kMaxStack = 16384;

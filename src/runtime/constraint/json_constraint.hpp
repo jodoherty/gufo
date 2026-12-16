@@ -246,6 +246,13 @@ public:
   [[nodiscard]] const std::string& prompt() const { return prompt_; }
 
 private:
+  static constexpr std::uint32_t kTerminal = 1U << 31;
+  static constexpr std::uint32_t kLexeme = 1U << 30;
+  static constexpr std::uint32_t kArguments = 1U << 29;
+  static constexpr std::uint32_t kControl = 1U << 28;
+  static constexpr std::uint32_t kLeaf = kTerminal | kLexeme;
+  static constexpr std::uint32_t kSymbolMask =
+      ~(kTerminal | kLexeme | kArguments | kControl);
   JsonConstraint() = default;
   friend class JsonConstraintCompiler;
   friend class ConstraintVocabulary;
@@ -257,6 +264,10 @@ private:
       bool forbid_calls = false, std::string_view forbid_end = {});
   State CanonicalMaskState(const State& state, std::size_t token_bytes) const;
   State Expand(State state) const;
+  State Advance(const State& state, unsigned char byte, bool control) const;
+  // Whether any active leaf in `state` is structural framing or reasoning
+  // markup that may match a control token.
+  bool AllowsControl(const State& state) const;
   // Whether `state` is still in the WithReasoning phase, or its opener.
   bool InReasoning(const State& state) const;
   std::vector<Rule> rules_;
@@ -285,6 +296,10 @@ public:
   struct Piece {
     std::string text;
     bool stop{false};
+    /// Special/control vocabulary entry (e.g. `</think>`, `<tool_call>`).
+    /// Admitted only at structural framing or reasoning positions, never inside
+    /// JSON or tool-argument data.
+    bool control{false};
   };
   using Reader = std::function<Piece(std::uint32_t)>;
   explicit ConstraintVocabulary(std::uint32_t size, const Reader& reader);
@@ -320,6 +335,7 @@ private:
   std::vector<Node> trie_{1};
   std::vector<Piece> pieces_;
   std::vector<std::uint32_t> next_token_;
+  std::vector<std::uint32_t> control_tokens_;
   std::vector<std::uint32_t> reasoning_boundary_tokens_;
   std::size_t max_token_bytes_{0};
 };

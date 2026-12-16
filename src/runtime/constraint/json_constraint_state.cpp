@@ -88,13 +88,21 @@ JsonConstraint::State JsonConstraint::Start() const {
 
 JsonConstraint::State JsonConstraint::Advance(const State& state,
                                               unsigned char byte) const {
+  return Advance(state, byte, false);
+}
+
+JsonConstraint::State JsonConstraint::Advance(const State& state,
+                                              unsigned char byte,
+                                              bool control) const {
   State next;
   for (const auto& stack : state) {
     if (stack.symbols.empty())
       continue;
     const auto symbol = stack.symbols.back();
+    if (control && !(symbol & kControl))
+      continue;
     if (symbol & kLexeme) {
-      const auto& lexeme = lexemes_.at(symbol & ~kLexeme);
+      const auto& lexeme = lexemes_.at(symbol & kSymbolMask);
       if (!lexeme->AllowsByte(byte))
         continue;
       auto lexeme_state = stack.lexeme;
@@ -110,7 +118,7 @@ JsonConstraint::State JsonConstraint::Advance(const State& state,
         candidate.lexeme.clear();
       }
       next.push_back(std::move(candidate));
-    } else if (classes_.at(symbol & ~kTerminal).test(byte)) {
+    } else if (classes_.at(symbol & kSymbolMask).test(byte)) {
       next.push_back(stack);
       next.back().symbols.pop_back();
     }
@@ -129,7 +137,7 @@ bool JsonConstraint::InReasoning(const State& state) const {
   return std::ranges::any_of(state, [&](const auto& stack) {
     return std::ranges::any_of(stack.symbols, [&](std::uint32_t symbol) {
       if (symbol & kLexeme)
-        return (symbol & ~kLexeme) >= reasoning_lexemes_;
+        return (symbol & kSymbolMask) >= reasoning_lexemes_;
       return !(symbol & (kTerminal | kArguments)) && symbol >= reasoning_rules_;
     });
   });
@@ -140,7 +148,7 @@ JsonConstraint::State JsonConstraint::CanonicalMaskState(
   auto canonical = state;
   for (auto& stack : canonical)
     if (!stack.symbols.empty() && (stack.symbols.back() & kLexeme))
-      lexemes_.at(stack.symbols.back() & ~kLexeme)
+      lexemes_.at(stack.symbols.back() & kSymbolMask)
           ->CanonicalMaskState(stack.lexeme, token_bytes);
   std::ranges::sort(canonical);
   canonical.erase(std::unique(canonical.begin(), canonical.end()),
@@ -166,7 +174,7 @@ ConstraintVocabulary::ConstraintVocabulary(std::uint32_t size,
   for (std::uint32_t token = 0; token < size; ++token) {
     pieces_.push_back(reader(token));
     const auto& piece = pieces_.back();
-    if (piece.stop || piece.text.empty() ||
+    if (piece.stop || piece.control || piece.text.empty() ||
         piece.text.find('<') != std::string::npos)
       reasoning_boundary_tokens_.push_back(token);
     total_bytes += piece.text.size();
@@ -178,6 +186,10 @@ ConstraintVocabulary::ConstraintVocabulary(std::uint32_t size,
       throw std::invalid_argument(
           "constraint vocabulary token exceeds 4096 bytes");
     max_token_bytes_ = std::max(max_token_bytes_, piece.text.size());
+    if (piece.control) {
+      control_tokens_.push_back(token);
+      continue;
+    }
     std::uint32_t node = 0;
     for (unsigned char byte : piece.text) {
       auto index = dense_ids[node];
@@ -221,7 +233,7 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
     const JsonConstraint& grammar, const JsonConstraint::State& state) const {
   if (std::ranges::any_of(state, [&](const auto& stack) {
         return !stack.symbols.empty() && (stack.symbols.back() & kLexeme) &&
-               grammar.lexemes_.at(stack.symbols.back() & ~kLexeme)
+               grammar.lexemes_.at(stack.symbols.back() & kSymbolMask)
                    ->PlainReasoning(stack.lexeme);
       })) {
     // Neither native boundary can begin without '<'. Most vocabulary entries
@@ -253,7 +265,7 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
     CachedState(const JsonConstraint::State& s, const JsonConstraint& grammar)
         : state(s), direct(std::ranges::any_of(s, [&](const auto& stack) {
             return !stack.symbols.empty() && (stack.symbols.back() & kLexeme) &&
-                   !grammar.lexemes_.at(stack.symbols.back() & ~kLexeme)
+                   !grammar.lexemes_.at(stack.symbols.back() & kSymbolMask)
                         ->CacheTransitions();
           })) {
       next.fill(UINT32_MAX);
@@ -320,6 +332,12 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
     }
   };
   walk(walk, 0, 0);
+  if (grammar.AllowsControl(state)) {
+    for (const auto token : control_tokens_) {
+      if (Allows(grammar, state, token))
+        mask[token] = 1;
+    }
+  }
   if (std::ranges::none_of(mask, [](auto value) { return value != 0; }))
     throw ConstraintRuntimeError("JSON constraint has no valid token");
   return mask;
@@ -336,7 +354,7 @@ JsonConstraint::State ConstraintVocabulary::Accept(
     throw ConstraintRuntimeError("invalid token accepted by JSON constraint");
   auto next = state;
   for (unsigned char byte : piece.text)
-    next = grammar.Advance(next, byte);
+    next = grammar.Advance(next, byte, piece.control);
   if (next.empty())
     throw ConstraintRuntimeError("invalid token accepted by JSON constraint");
   return next;
@@ -352,9 +370,11 @@ bool ConstraintVocabulary::Allows(const JsonConstraint& grammar,
     return grammar.Complete(state);
   if (piece.text.empty())
     return grammar.automatic_tools_ && grammar.Complete(state);
+  if (piece.control && !grammar.AllowsControl(state))
+    return false;
   auto next = state;
   for (const unsigned char byte : piece.text) {
-    next = grammar.Advance(next, byte);
+    next = grammar.Advance(next, byte, piece.control);
     if (next.empty())
       return false;
   }
