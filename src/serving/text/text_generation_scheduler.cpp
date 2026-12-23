@@ -597,7 +597,10 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
             return on_token(TokenPiece(
                 {reinterpret_cast<const char*>(event.text.data),
                  event.text.len},
-                static_cast<const DecodedLogprobs*>(event.logprobs)));
+                static_cast<const DecodedLogprobs*>(event.logprobs),
+                event.has_token_id
+                    ? std::optional<sampling::TokenId>(event.token_id)
+                    : std::nullopt));
           });
         }
         continue;

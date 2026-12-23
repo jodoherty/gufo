@@ -266,7 +266,7 @@ impl Core<'_> {
         if exact {
             job.text.extend_from_slice(&piece);
         }
-        if !piece.is_empty() && !job.publish_piece(&piece, Logprobs::NONE, 0) {
+        if !piece.is_empty() && !job.publish_piece(&piece, Logprobs::NONE, 0, None) {
             return Err(Failure::Reason(REASON_BACKPRESSURE));
         }
         if job.stops.stopped() {
@@ -286,7 +286,7 @@ impl Core<'_> {
         if job.stops.enabled() {
             let tail = job.stops.finish();
             job.text.extend_from_slice(&tail);
-            if !tail.is_empty() && !job.publish_piece(&tail, Logprobs::NONE, 0) {
+            if !tail.is_empty() && !job.publish_piece(&tail, Logprobs::NONE, 0, None) {
                 return Err(Failure::Reason(REASON_BACKPRESSURE));
             }
         }

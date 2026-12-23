@@ -149,6 +149,27 @@ typedef enum GufoGenerationToolChoice {
 /* No grammar held the arguments to their schemas: a value that fits none of
    its declared types is kept as written instead of rejecting the call. */
 #define GUFO_GENERATION_UNENFORCED_VALUES 128u
+/* reasoning.open only matches pieces tagged CONTROL_REASONING_OPEN. */
+#define GUFO_GENERATION_STRICT_REASONING_OPEN 256u
+/* reasoning.close only matches pieces tagged CONTROL_REASONING_CLOSE. */
+#define GUFO_GENERATION_STRICT_REASONING_CLOSE 512u
+/* qwen_open only matches pieces tagged CONTROL_TOOL_OPEN. */
+#define GUFO_GENERATION_STRICT_TOOL_OPEN 1024u
+
+typedef enum GufoGenerationControl {
+  GUFO_GENERATION_CONTROL_NONE = 0,
+  GUFO_GENERATION_CONTROL_REASONING_OPEN = 1,
+  GUFO_GENERATION_CONTROL_REASONING_CLOSE = 2,
+  GUFO_GENERATION_CONTROL_TOOL_OPEN = 3,
+  GUFO_GENERATION_CONTROL_TOOL_CLOSE = 4,
+} GufoGenerationControl;
+
+/* A control token span [begin, begin + size) in the raw decoded bytes. */
+typedef struct GufoGenerationControlSpan {
+  size_t begin;
+  size_t size;
+  uint32_t kind; /* GufoGenerationControl */
+} GufoGenerationControlSpan;
 
 /* Every pointer is read while a parser is made only; the callbacks and
    context stay in use as long as the parser. */

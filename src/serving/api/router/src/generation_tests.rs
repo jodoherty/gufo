@@ -189,7 +189,7 @@ extern "C" fn run(
                 && pieces
                     .iter()
                     .zip(&tokens)
-                    .all(|(text, token)| piece(events.call, view(text), token))
+                    .all(|(text, token)| piece(events.call, view(text), token, 0))
         };
         generated.cancelled = !heard;
     }

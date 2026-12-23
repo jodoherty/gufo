@@ -122,6 +122,43 @@ GenerationMarkup RequestMarkup(
   return markup;
 }
 
+GenerationControl ClassifyControlToken(
+    std::optional<std::uint32_t> token_id,
+    const TextGenerationBackend::GenerationRequest::ControlTokens& controls) {
+  if (!token_id.has_value())
+    return GenerationControl::kNone;
+  if (controls.reasoning_open && *token_id == *controls.reasoning_open)
+    return GenerationControl::kReasoningOpen;
+  if (controls.reasoning_close && *token_id == *controls.reasoning_close)
+    return GenerationControl::kReasoningClose;
+  if (controls.tool_open && *token_id == *controls.tool_open)
+    return GenerationControl::kToolOpen;
+  if (controls.tool_close && *token_id == *controls.tool_close)
+    return GenerationControl::kToolClose;
+  return GenerationControl::kNone;
+}
+
+std::vector<GufoGenerationControlSpan> BuildControlSpans(
+    const TextGenerationBackend::Result& result,
+    const TextGenerationBackend::GenerationRequest::ControlTokens& controls) {
+  std::vector<GufoGenerationControlSpan> spans;
+  if (result.piece_ends.size() != result.tokens.size())
+    return spans;
+  std::size_t begin = 0;
+  for (std::size_t i = 0; i < result.tokens.size(); ++i) {
+    const std::size_t end = result.piece_ends[i];
+    if (end > begin && end <= result.text.size()) {
+      const auto kind = ClassifyControlToken(result.tokens[i], controls);
+      if (kind != GenerationControl::kNone)
+        spans.push_back({.begin = begin,
+                         .size = end - begin,
+                         .kind = static_cast<std::uint32_t>(kind)});
+    }
+    begin = end;
+  }
+  return spans;
+}
+
 std::uint32_t Choice(ChatRequest::ToolChoice choice) {
   switch (choice) {
     case ChatRequest::ToolChoice::kNone:
@@ -195,6 +232,9 @@ struct GufoApiGeneration {
   std::string timings;
   std::string log_details;
   GufoChatMetrics metrics{};
+  TextGenerationBackend::GenerationRequest::ControlTokens control_tokens{};
+  bool strict_controls{false};
+  std::vector<GufoGenerationControlSpan> control_spans;
 };
 
 namespace gufo::server {
@@ -281,15 +321,24 @@ void Run(GufoApiGeneration& generation, const GufoApiGenerationEvents* events,
     Logprobs logprobs;
     result = generation.request->Wait(
         [&](const TokenPiece& piece) {
+          const auto control =
+              generation.strict_controls
+                  ? ClassifyControlToken(piece.token_id, generation.control_tokens)
+                  : GenerationControl::kNone;
+          const auto raw_control = static_cast<std::uint32_t>(control);
           if (piece.logprobs == nullptr)
-            return events->piece(events->call, Slice(piece.text), nullptr);
+            return events->piece(events->call, Slice(piece.text), nullptr,
+                                 raw_control);
           logprobs.Clear();
           logprobs.Add(*piece.logprobs);
           return events->piece(events->call, Slice(piece.text),
-                               logprobs.tokens().data());
+                               logprobs.tokens().data(), raw_control);
         },
         on_progress, [&] { return events->start(events->call); });
   }
+  if (generation.strict_controls)
+    generation.control_spans =
+        BuildControlSpans(result, generation.control_tokens);
   for (const auto& token : result.logprobs)
     generation.logprobs.Add(token);
   if (result.component_cache)
@@ -351,6 +400,8 @@ void Run(GufoApiGeneration& generation, const GufoApiGenerationEvents* events,
       .metrics = &generation.metrics,
       .log_details = Slice(generation.log_details),
       .usage = Slice(generation.usage),
+      .controls = generation.control_spans.data(),
+      .control_count = generation.control_spans.size(),
   };
   end(GUFO_API_END_OK);
 }
@@ -390,6 +441,8 @@ GufoApiStarted StartGeneration(TextGenerationBackend& backend,
                            Cancellation(cancel), decoded.stream || observe);
   });
   const auto& running = *generation->request;
+  generation->control_tokens = running.ControlTokenIds();
+  generation->strict_controls = chat.stop_sequences.empty();
   generation->parse.emplace(GenerationSetup{
       .initial = initial,
       .reasoning = running.ReasoningDelimiters(),
@@ -400,6 +453,12 @@ GufoApiStarted StartGeneration(TextGenerationBackend& backend,
       .tools = chat.tools,
       .track_spans = observe,
       .buffered = !decoded.stream && !observe,
+      .strict_reasoning_open = generation->strict_controls &&
+                               generation->control_tokens.reasoning_open.has_value(),
+      .strict_reasoning_close = generation->strict_controls &&
+                                generation->control_tokens.reasoning_close.has_value(),
+      .strict_tool_open = generation->strict_controls &&
+                          generation->control_tokens.tool_open.has_value(),
   });
   generation->tools.reserve(chat.tools.size());
   for (const auto& tool : chat.tools)

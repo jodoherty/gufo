@@ -2,11 +2,12 @@
 //! host callbacks, and the opaque streaming handle.
 
 use crate::config::{
-    Config, DialectScan, Envelope, Error, Host, Initial, Markup, Mode, QwenCall, QwenParameter,
-    QwenScan, Reasoning, ScannedArgument, ScannedCall, Tool, ToolChoice, Unsatisfied,
+    Config, ControlKind, ControlSpan, DialectScan, Envelope, Error, Host, Initial, Markup, Mode,
+    QwenCall, QwenParameter, QwenScan, Reasoning, ScannedArgument, ScannedCall, Tool, ToolChoice,
+    Unsatisfied,
 };
 use crate::events::{Event, Sink, Span};
-use crate::parse::{emit_final, parse};
+use crate::parse::{emit_final, parse_with_controls};
 use crate::quote::QuoteTracker;
 use crate::stream::Stream;
 use crate::stream::utf8::Decoder;
@@ -132,6 +133,28 @@ pub const GUFO_GENERATION_BUFFERED: u32 = 16;
 pub const GUFO_GENERATION_REASONING_REPEATS: u32 = 32;
 pub const GUFO_GENERATION_UNTYPED_VALUES: u32 = 64;
 pub const GUFO_GENERATION_UNENFORCED_VALUES: u32 = 128;
+pub const GUFO_GENERATION_STRICT_REASONING_OPEN: u32 = 256;
+pub const GUFO_GENERATION_STRICT_REASONING_CLOSE: u32 = 512;
+pub const GUFO_GENERATION_STRICT_TOOL_OPEN: u32 = 1024;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GufoGenerationControlSpan {
+    pub begin: usize,
+    pub size: usize,
+    pub kind: u32,
+}
+
+pub fn decode_control(kind: u32) -> Result<ControlKind, Error> {
+    match kind {
+        0 => Ok(ControlKind::None),
+        1 => Ok(ControlKind::ReasoningOpen),
+        2 => Ok(ControlKind::ReasoningClose),
+        3 => Ok(ControlKind::ToolOpen),
+        4 => Ok(ControlKind::ToolClose),
+        _ => Err(Error::Internal),
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -252,7 +275,10 @@ unsafe fn decode(raw: &GufoGenerationConfig) -> Result<Config, Error> {
         | GUFO_GENERATION_BUFFERED
         | GUFO_GENERATION_REASONING_REPEATS
         | GUFO_GENERATION_UNTYPED_VALUES
-        | GUFO_GENERATION_UNENFORCED_VALUES;
+        | GUFO_GENERATION_UNENFORCED_VALUES
+        | GUFO_GENERATION_STRICT_REASONING_OPEN
+        | GUFO_GENERATION_STRICT_REASONING_CLOSE
+        | GUFO_GENERATION_STRICT_TOOL_OPEN;
     if raw.flags & !known != 0 {
         return Err(Error::Internal);
     }
@@ -268,6 +294,7 @@ unsafe fn decode(raw: &GufoGenerationConfig) -> Result<Config, Error> {
                 dialect: raw.flags & GUFO_GENERATION_DIALECT != 0,
                 untyped_values: raw.flags & GUFO_GENERATION_UNTYPED_VALUES != 0,
                 unenforced_values: raw.flags & GUFO_GENERATION_UNENFORCED_VALUES != 0,
+                strict_tool_open: raw.flags & GUFO_GENERATION_STRICT_TOOL_OPEN != 0,
                 reasoning_separator: copy_bytes(raw.reasoning_separator)?,
                 qwen_open: copy_bytes(raw.qwen_open)?,
                 envelope: Envelope {
@@ -280,6 +307,8 @@ unsafe fn decode(raw: &GufoGenerationConfig) -> Result<Config, Error> {
                 open: copy_bytes(raw.reasoning_open)?,
                 close: copy_bytes(raw.reasoning_close)?,
                 repeats: raw.flags & GUFO_GENERATION_REASONING_REPEATS != 0,
+                strict_open: raw.flags & GUFO_GENERATION_STRICT_REASONING_OPEN != 0,
+                strict_close: raw.flags & GUFO_GENERATION_STRICT_REASONING_CLOSE != 0,
             },
             gufo_ffi::input(raw.tools, raw.tool_count).ok_or(Error::Internal)?,
         )
@@ -620,7 +649,16 @@ impl GufoGeneration {
     }
 
     pub fn feed(&mut self, bytes: &[u8], sink: &mut dyn Sink) -> Result<(), Error> {
-        self.stream.feed(bytes, &mut self.host, sink)
+        self.feed_control(bytes, ControlKind::None, sink)
+    }
+
+    pub fn feed_control(
+        &mut self,
+        bytes: &[u8],
+        control: ControlKind,
+        sink: &mut dyn Sink,
+    ) -> Result<(), Error> {
+        self.stream.feed_control(bytes, control, &mut self.host, sink)
     }
 
     pub fn finish(
@@ -645,12 +683,29 @@ pub unsafe fn parse_whole(
     sink: &mut dyn Sink,
 ) -> Result<(), Error> {
     // SAFETY: the caller's config is valid during this call.
+    unsafe { parse_whole_controls(raw, bytes, &[], enforce_required, sink) }
+}
+
+/// Parses a whole reply with sorted control-token spans in `bytes`.
+///
+/// # Safety
+/// As for `parse_whole`.
+#[allow(unsafe_code)]
+pub unsafe fn parse_whole_controls(
+    raw: &GufoGenerationConfig,
+    bytes: &[u8],
+    controls: &[ControlSpan],
+    enforce_required: bool,
+    sink: &mut dyn Sink,
+) -> Result<(), Error> {
+    // SAFETY: the caller's config is valid during this call.
     let config = unsafe { decode(raw) }?;
     let mut decoded = Vec::new();
     Decoder::default().push(bytes, true, &mut decoded)?;
-    let parsed = parse(
+    let parsed = parse_with_controls(
         &decoded,
         &config,
+        controls,
         enforce_required,
         false,
         config.track_spans,

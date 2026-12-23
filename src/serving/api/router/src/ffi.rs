@@ -12,7 +12,7 @@ use gufo_decision::GufoDecisionService;
 use gufo_embed::GufoEmbedService;
 use gufo_embedding_request::GufoEmbeddingOptions;
 use gufo_ffi::guard;
-use gufo_generation_parse::GufoGenerationConfig;
+use gufo_generation_parse::{GufoGenerationConfig, GufoGenerationControlSpan};
 use gufo_http_server::{
     GufoHttpBytesSink, GufoHttpServer, GufoHttpServerConfig, GufoHttpSliceView, GufoWsSession,
 };
@@ -563,6 +563,7 @@ pub struct GufoApiGenerationEvents {
             call: *mut c_void,
             text: GufoHttpSliceView,
             logprobs: *const GufoApiTokenLogprobs,
+            control: u32,
         ) -> bool,
     >,
     pub progress: Option<
@@ -588,6 +589,8 @@ pub struct GufoApiGenerated {
     pub metrics: *const GufoChatMetrics,
     pub log_details: GufoHttpSliceView,
     pub usage: GufoHttpSliceView,
+    pub controls: *const GufoGenerationControlSpan,
+    pub control_count: usize,
 }
 
 impl GufoApiGenerated {
@@ -601,6 +604,8 @@ impl GufoApiGenerated {
         metrics: std::ptr::null(),
         log_details: EMPTY,
         usage: EMPTY,
+        controls: std::ptr::null(),
+        control_count: 0,
     };
 }
 

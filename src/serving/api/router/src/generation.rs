@@ -10,8 +10,10 @@ use crate::text_model::{Caller, Refusal, Stop, TextModel, silent};
 use gufo_chat_request::completion::Completion;
 use gufo_chat_response::{Metrics, read_metrics};
 use gufo_ffi::guard;
-use gufo_generation_parse::config::Unsatisfied;
-use gufo_generation_parse::{Error, GufoGeneration, Sink, parse_whole};
+use gufo_generation_parse::config::{ControlKind, ControlSpan, Unsatisfied};
+use gufo_generation_parse::{
+    Error, GufoGeneration, GufoGenerationControlSpan, Sink, decode_control, parse_whole_controls,
+};
 use gufo_http_server::GufoHttpSliceView;
 use std::ffi::c_void;
 
@@ -38,7 +40,12 @@ pub trait Listener {
     /// At most once, before the others: the request runs, or waits for long.
     fn start(&mut self) -> bool;
     /// `logprobs`: the chosen token first, then the alternatives.
-    fn piece(&mut self, text: &[u8], logprobs: Option<&[GufoApiLogprob]>) -> bool;
+    fn piece(
+        &mut self,
+        text: &[u8],
+        logprobs: Option<&[GufoApiLogprob]>,
+        control: ControlKind,
+    ) -> bool;
     fn progress(&mut self, progress: Progress) -> bool;
 }
 
@@ -63,11 +70,12 @@ extern "C" fn on_piece(
     call: *mut c_void,
     text: GufoHttpSliceView,
     logprobs: *const GufoApiTokenLogprobs,
+    control: u32,
 ) -> bool {
     heard(call, |listener| {
         // SAFETY: valid during the callback, or null.
         let logprobs = unsafe { logprobs.as_ref() }.map(entries);
-        listener.piece(bytes(&text), logprobs)
+        listener.piece(bytes(&text), logprobs, decode_control(control).unwrap_or_default())
     })
 }
 
@@ -113,6 +121,11 @@ impl<'g> Generated<'g> {
     /// A completion's token counts as JSON.
     pub fn usage(&self) -> &'g [u8] {
         bytes(&self.0.usage)
+    }
+
+    pub fn controls(&self) -> &'g [GufoGenerationControlSpan] {
+        // SAFETY: the interface's contract.
+        unsafe { gufo_ffi::input(self.0.controls, self.0.control_count) }.unwrap_or_default()
     }
 
     pub fn metrics(&self) -> Option<Metrics> {
@@ -292,8 +305,22 @@ impl<'a> Generation<'a> {
     pub fn parse(&self, text: &[u8], enforce: bool, sink: &mut dyn Sink) -> Result<(), Stop> {
         // SAFETY: valid until the release.
         let config = unsafe { self.started.parse.as_ref() }.ok_or_else(silent)?;
+        let raw_controls = self.generated.get().map_or(&[][..], |generated| {
+            // SAFETY: the interface's contract, valid until the release.
+            unsafe { gufo_ffi::input(generated.controls, generated.control_count) }
+                .unwrap_or_default()
+        });
+        let mut controls = Vec::new();
+        controls.try_reserve(raw_controls.len()).map_err(|_| Stop::Threw(crate::memory::no_memory()))?;
+        for span in raw_controls {
+            let kind = decode_control(span.kind).map_err(|error| self.parse_stop(error))?;
+            if kind != ControlKind::None {
+                controls.push(ControlSpan { begin: span.begin, size: span.size, kind });
+            }
+        }
         // SAFETY: as above.
-        unsafe { parse_whole(config, text, enforce, sink) }.map_err(|error| self.parse_stop(error))
+        unsafe { parse_whole_controls(config, text, &controls, enforce, sink) }
+            .map_err(|error| self.parse_stop(error))
     }
 
     fn parse_stop(&self, error: Error) -> Stop {
@@ -352,7 +379,16 @@ impl Parser<'_> {
     }
 
     pub fn feed(&mut self, text: &[u8], output: &mut impl Output) -> Result<bool, Stop> {
-        let result = self.parser.feed(text, output);
+        self.feed_control(text, ControlKind::None, output)
+    }
+
+    pub fn feed_control(
+        &mut self,
+        text: &[u8],
+        control: ControlKind,
+        output: &mut impl Output,
+    ) -> Result<bool, Stop> {
+        let result = self.parser.feed_control(text, control, output);
         self.ended(result, output)
     }
 

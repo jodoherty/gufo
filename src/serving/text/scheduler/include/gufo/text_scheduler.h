@@ -467,6 +467,9 @@ typedef struct GufoSchedulerEvent {
   /* PIECE; also the whole text at END. */
   GufoSchedulerBytes text;
   const void* logprobs;
+  /* PIECE; the selected token ID, when it is known. */
+  uint32_t token_id;
+  bool has_token_id;
   /* END. `failed`: the lane keeps the exception. */
   bool failed;
   GufoSchedulerNumbers numbers;

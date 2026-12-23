@@ -2,21 +2,28 @@
 //! (`ParseStructuredGeneration`). Markers in JSON strings are data; only the
 //! initial reasoning phase has markup semantics.
 
+use super::plain::strip_duplicate_reasoning_close;
 use super::{Parsed, copy, rebase, set_text};
-use crate::config::{Config, Error, Host, Initial, ToolChoice, Unsatisfied};
+use crate::config::{
+    Config, ControlKind, ControlSpan, Error, Host, Initial, ToolChoice, Unsatisfied, find_marker,
+    has_control_at,
+};
 use crate::events::Span;
 use crate::framing::content_before;
-use crate::markers::{earliest, held_prefix, is_prefix, reasoning_tool};
+use crate::markers::{
+    earliest_with_controls, held_prefix_with_controls, is_prefix, reasoning_tool_with_controls,
+};
 use crate::markup::qwen;
 use crate::quote::QuoteTracker;
 use crate::reasoning::{LEADING, after_separator};
-use crate::text::{NPOS, find, find_first_not_of, offset_in, substr, trim};
+use crate::text::{NPOS, find_first_not_of, offset_in, substr, trim};
 
 #[allow(clippy::too_many_arguments)]
 pub fn parse(
     raw: &[u8],
     initial: Initial,
     config: &Config,
+    controls: &[ControlSpan],
     enforce_required: bool,
     tool_only: bool,
     quotes: &mut QuoteTracker,
@@ -33,6 +40,8 @@ pub fn parse(
     let tools = &config.tools;
     let choice = config.choice;
     let required = choice == ToolChoice::Required;
+    let strict_tool = markup.strict_tool_open;
+    let qwen_open = &markup.qwen_open;
     let mut parsed = Parsed::default();
     let source = raw;
     let mut raw = raw;
@@ -42,24 +51,52 @@ pub fn parse(
         if !reasoning.open.is_empty()
             && leading != NPOS
             && raw[leading..].starts_with(&reasoning.open)
+            && (!reasoning.strict_open
+                || has_control_at(controls, leading, ControlKind::ReasoningOpen))
         {
             raw = &raw[leading..];
             initial = Initial::Reasoning;
         }
     }
     if initial == Initial::Reasoning {
-        if raw.starts_with(&reasoning.open) {
+        if !reasoning.open.is_empty()
+            && raw.starts_with(&reasoning.open)
+            && (!reasoning.strict_open
+                || has_control_at(controls, offset_in(source, raw), ControlKind::ReasoningOpen))
+        {
             raw = &raw[reasoning.open.len()..];
         }
-        let end = find(raw, &reasoning.close, 0);
+        let raw_base = offset_in(source, raw);
+        let end = find_marker(
+            raw,
+            raw_base,
+            0,
+            &reasoning.close,
+            reasoning.strict_close,
+            ControlKind::ReasoningClose,
+            controls,
+        );
         quotes.reset(raw, 0);
         let call = if config.recognize_tools() {
-            reasoning_tool(raw, &markup.reasoning_markers, quotes, 0)
+            reasoning_tool_with_controls(
+                raw,
+                raw_base,
+                &markup.reasoning_markers,
+                quotes,
+                0,
+                strict_tool,
+                qwen_open,
+                controls,
+            )
         } else {
             NPOS
         };
         if call < end {
-            if partial && quotes.unclosed_at(call) {
+            let call_is_control = strict_tool
+                && !qwen_open.is_empty()
+                && raw[call..].starts_with(qwen_open)
+                && has_control_at(controls, raw_base + call, ControlKind::ToolOpen);
+            if partial && !call_is_control && quotes.unclosed_at(call) {
                 return Ok(parsed);
             }
             parsed.reasoning = copy(&raw[..call])?;
@@ -77,8 +114,18 @@ pub fn parse(
     let trimmed = trim(raw);
     let held_opener = required && trimmed.is_empty() && !raw.is_empty() && is_prefix(raw, markers);
     let content = if tool_only || held_opener { raw } else { trimmed };
+    let content_base = offset_in(source, content);
     quotes.reset(content, 0);
-    let first = earliest(content, markers, quotes, 0);
+    let first = earliest_with_controls(
+        content,
+        content_base,
+        markers,
+        quotes,
+        0,
+        strict_tool,
+        qwen_open,
+        controls,
+    );
     if !tools.is_empty()
         && choice != ToolChoice::None
         && (tool_only || first == 0)
@@ -87,38 +134,49 @@ pub fn parse(
     {
         let mut native = super::plain::parse(
             content,
+            content_base,
             Initial::Content,
             config,
+            controls,
             enforce_required,
             quotes,
             partial,
             track,
             host,
         )?;
-        rebase(&mut native, offset_in(source, content));
+        rebase(&mut native, content_base);
         native.reasoning = parsed.reasoning;
         return Ok(native);
     }
     let tool_start = &markup.qwen_open;
-    let mut marker = if tool_only { earliest(content, markers, quotes, 0) } else { 0 };
+    let mut marker = if tool_only { first } else { 0 };
     if tool_only && required && marker == NPOS {
-        let held = held_prefix(content, content.len(), markers, quotes);
+        let held = held_prefix_with_controls(
+            content,
+            content.len(),
+            markers,
+            quotes,
+            strict_tool,
+            qwen_open,
+        );
         if held > 0 {
             marker = content.len() - held;
         }
     }
+    let starts_tool = markup.qwen_calls
+        && content.starts_with(tool_start)
+        && (!strict_tool || has_control_at(controls, content_base, ControlKind::ToolOpen));
     if !tools.is_empty()
         && choice != ToolChoice::None
         && !content.is_empty()
         && marker != NPOS
-        && (tool_only
-            || (markup.qwen_calls && content.starts_with(tool_start))
-            || is_prefix(content, markers))
+        && (tool_only || starts_tool || is_prefix(content, markers))
     {
         let mut call = Parsed::default();
         let mut spans = Vec::new();
         qwen::parse_calls(
             content,
+            content_base,
             tool_start,
             tools,
             &mut call.calls,
@@ -126,6 +184,8 @@ pub fn parse(
             false,
             markup.unenforced_values,
             partial,
+            strict_tool,
+            controls,
             host,
         )?;
         if tool_only {
@@ -153,11 +213,27 @@ pub fn parse(
                 cursor = end;
             }
             let tail = &content[cursor..];
-            let mut unfinished = earliest(content, markers, quotes, cursor);
+            let mut unfinished = earliest_with_controls(
+                content,
+                content_base,
+                markers,
+                quotes,
+                cursor,
+                strict_tool,
+                qwen_open,
+                controls,
+            );
             if unfinished != NPOS {
                 unfinished -= cursor;
             } else if !enforce_required && required {
-                let held = held_prefix(content, content.len(), markers, quotes);
+                let held = held_prefix_with_controls(
+                    content,
+                    content.len(),
+                    markers,
+                    quotes,
+                    strict_tool,
+                    qwen_open,
+                );
                 if held > 0 {
                     // Wraps as C++ size_t does when the held bytes start
                     // before `cursor`; the stop then falls before it.
@@ -184,8 +260,26 @@ pub fn parse(
                 cursor > 0,
             ))?;
         }
-        if call.calls.is_empty() && marker != NPOS && quotes.unclosed_at(marker) && !required {
+        let marker_is_control = strict_tool
+            && !qwen_open.is_empty()
+            && marker < content.len()
+            && content[marker..].starts_with(qwen_open)
+            && has_control_at(controls, content_base + marker, ControlKind::ToolOpen);
+        if call.calls.is_empty()
+            && marker != NPOS
+            && !marker_is_control
+            && quotes.unclosed_at(marker)
+            && !required
+        {
             set_text(&mut parsed, raw, source, track)?;
+            if reasoning.strict_close {
+                strip_duplicate_reasoning_close(
+                    &mut parsed,
+                    offset_in(source, raw),
+                    &reasoning.close,
+                    controls,
+                )?;
+            }
             return Ok(parsed);
         }
         call.hide_tool_markup = true;
@@ -193,6 +287,9 @@ pub fn parse(
             return Err(Error::ToolChoiceUnsatisfied(Unsatisfied::NotCompleted));
         }
         call.reasoning = parsed.reasoning;
+        if reasoning.strict_close {
+            strip_duplicate_reasoning_close(&mut call, content_base, &reasoning.close, controls)?;
+        }
         return Ok(call);
     }
     if enforce_required && required {
@@ -207,5 +304,13 @@ pub fn parse(
         raw
     };
     set_text(&mut parsed, text, source, track)?;
+    if reasoning.strict_close {
+        strip_duplicate_reasoning_close(
+            &mut parsed,
+            offset_in(source, text),
+            &reasoning.close,
+            controls,
+        )?;
+    }
     Ok(parsed)
 }

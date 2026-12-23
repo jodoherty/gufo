@@ -52,7 +52,7 @@ impl Core<'_> {
         job.numbers.stop_token = token.unwrap_or(0);
         job.numbers.has_stop_token = token.is_some();
         let (kept, bytes) = self.keep_logprobs(job, logprobs)?;
-        if !kept.is_none() && !job.publish_piece(&[], kept, bytes) {
+        if !kept.is_none() && !job.publish_piece(&[], kept, bytes, None) {
             return Err(Failure::Reason(REASON_LOGPROBS_BACKPRESSURE));
         }
         Ok(())
@@ -104,8 +104,9 @@ impl Core<'_> {
         } else {
             text
         };
+        let token_id = if filtered { None } else { Some(token.token) };
         if (!text.is_empty() || !filtered || !logprobs.is_none())
-            && !job.publish_piece(text, logprobs, logprob_bytes)
+            && !job.publish_piece(text, logprobs, logprob_bytes, token_id)
         {
             self.fail(job, Failure::Reason(REASON_BACKPRESSURE));
             return Ok(false);

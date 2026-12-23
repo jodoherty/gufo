@@ -397,7 +397,7 @@ typedef struct GufoApiGenerationEvents {
   bool (*start)(void* call);
   /* `logprobs` is NULL without them. */
   bool (*piece)(void* call, GufoHttpSliceView text,
-                const GufoApiTokenLogprobs* logprobs);
+                const GufoApiTokenLogprobs* logprobs, uint32_t control);
   /* NULL when nobody asked for progress. */
   bool (*progress)(void* call, size_t total, size_t cached, size_t processed,
                    int64_t time_ms);
@@ -415,6 +415,9 @@ typedef struct GufoApiGenerated {
   GufoHttpSliceView log_details;
   /* A completion's token counts as JSON. */
   GufoHttpSliceView usage;
+  /* Sorted actual control-token spans in `text`, when they are known. */
+  const GufoGenerationControlSpan* controls;
+  size_t control_count;
 } GufoApiGenerated;
 
 /* The text model. Each call with an `ended` calls it once, except `complete`,

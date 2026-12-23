@@ -12,6 +12,7 @@ use std::time::Instant;
 pub struct Piece {
     pub text: Vec<u8>,
     pub logprobs: Logprobs,
+    pub token_id: Option<u32>,
     pub cost: usize,
 }
 
@@ -48,7 +49,13 @@ pub struct Output {
 
 impl Job {
     /// Queues a piece for a stream; false when a buffer limit refuses it.
-    pub fn publish_piece(&self, text: &[u8], logprobs: Logprobs, logprob_bytes: usize) -> bool {
+    pub fn publish_piece(
+        &self,
+        text: &[u8],
+        logprobs: Logprobs,
+        logprob_bytes: usize,
+        token_id: Option<u32>,
+    ) -> bool {
         let request = &self.request;
         if !request.options.publish_pieces {
             return true;
@@ -56,7 +63,7 @@ impl Job {
         // An empty piece still takes a place in the queue: at no cost, any
         // number could wait for a slow consumer.
         let cost = text.len().max(1) + logprob_bytes;
-        let piece = Piece { text: text.to_vec(), logprobs, cost };
+        let piece = Piece { text: text.to_vec(), logprobs, token_id, cost };
         let common = &request.common;
         let limit = common.options.max_buffered_output_bytes_per_request;
         let refused = {
@@ -197,10 +204,13 @@ impl Consumer {
                 event.time_ms = progress.time_ms;
             }
             Next::Piece(piece) => {
+                let token_id = piece.token_id;
                 self.piece = piece.text;
                 event.kind = EVENT_PIECE;
                 event.text = Text::within(&self.piece);
                 event.logprobs = piece.logprobs.0;
+                event.token_id = token_id.unwrap_or(0);
+                event.has_token_id = token_id.is_some();
             }
             Next::End(end) => {
                 let end = self.end.insert(end);

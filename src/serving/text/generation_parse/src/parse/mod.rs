@@ -6,7 +6,7 @@ pub mod structured;
 
 use crate::args::Call;
 use crate::args::json_out::arguments_json;
-use crate::config::{Config, Error, Host, Mode};
+use crate::config::{Config, ControlSpan, Error, Host, Mode};
 use crate::events::{Event, Sink, Span};
 use crate::quote::QuoteTracker;
 use crate::text::offset_in;
@@ -85,6 +85,21 @@ pub fn parse(
     quotes: &mut QuoteTracker,
     host: &mut dyn Host,
 ) -> Result<Parsed, Error> {
+    parse_with_controls(raw, config, &[], enforce_required, partial, track, quotes, host)
+}
+
+/// As `parse`, with sorted control-token spans in `raw`.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_with_controls(
+    raw: &[u8],
+    config: &Config,
+    controls: &[ControlSpan],
+    enforce_required: bool,
+    partial: bool,
+    track: bool,
+    quotes: &mut QuoteTracker,
+    host: &mut dyn Host,
+) -> Result<Parsed, Error> {
     // Native grammars establish argument framing before the value completes.
     // Recovery from unconstrained/JSON fallback text still requires a full
     // call.
@@ -93,8 +108,10 @@ pub fn parse(
         Mode::Plain => {
             let mut parsed = plain::parse(
                 raw,
+                0,
                 config.initial,
                 config,
+                controls,
                 enforce_required,
                 quotes,
                 partial,
@@ -104,6 +121,9 @@ pub fn parse(
             if config.reasoning.repeats {
                 later_thoughts(&mut parsed, config)?;
             }
+            if !partial {
+                plain::recover_tool_close_calls(raw, &mut parsed, config, controls, host)?;
+            }
             Ok(parsed)
         }
         Mode::Structured | Mode::ToolOnly => {
@@ -111,6 +131,7 @@ pub fn parse(
                 raw,
                 config.initial,
                 config,
+                controls,
                 enforce_required,
                 config.mode == Mode::ToolOnly,
                 quotes,
@@ -121,6 +142,9 @@ pub fn parse(
             // A response format is one value; only tool turns hold blocks.
             if config.mode == Mode::ToolOnly && config.reasoning.repeats {
                 later_thoughts(&mut parsed, config)?;
+            }
+            if !partial {
+                plain::recover_tool_close_calls(raw, &mut parsed, config, controls, host)?;
             }
             Ok(parsed)
         }

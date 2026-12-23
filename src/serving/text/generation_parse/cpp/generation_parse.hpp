@@ -49,6 +49,22 @@ struct GenerationMarkup {
 /// `serving/api/generation_host.cpp`.
 GenerationMarkup SelectGenerationMarkup(const std::optional<std::string>& id);
 
+/// Control token classification for a fed piece or byte span in a response.
+enum class GenerationControl : std::uint32_t {
+  kNone = 0,
+  kReasoningOpen = 1,
+  kReasoningClose = 2,
+  kToolOpen = 3,
+  kToolClose = 4,
+};
+
+/// A control token's byte range `[begin, begin + size)` in raw decoded text.
+struct GenerationControlSpan {
+  std::size_t begin{0};
+  std::size_t size{0};
+  GenerationControl kind{GenerationControl::kNone};
+};
+
 /// What one response is parsed with. `tools` must outlive the parser.
 struct GenerationSetup {
   TextGenerationBackend::InitialOutputState initial{
@@ -63,6 +79,12 @@ struct GenerationSetup {
   bool track_spans{false};
   /// Fed pieces are only buffered: tool deltas come from the final parse.
   bool buffered{false};
+  /// reasoning.open only matches pieces/spans tagged kReasoningOpen.
+  bool strict_reasoning_open{false};
+  /// reasoning.close only matches pieces/spans tagged kReasoningClose.
+  bool strict_reasoning_close{false};
+  /// qwen_open only matches pieces/spans tagged kToolOpen.
+  bool strict_tool_open{false};
 };
 
 /// The parser's config for a caller in Rust, with what its callbacks need.

@@ -14,6 +14,7 @@ use crate::text_model::{Stop, silent};
 use crate::utf8::Decoder;
 use gufo_chat_request::completion::{Api, Completion};
 use gufo_chat_response::{GufoChatFinishReason, Metrics};
+use gufo_generation_parse::config::ControlKind;
 
 /// What every chunk and the whole reply start with.
 struct Head<'r> {
@@ -126,7 +127,12 @@ impl Listener for Chunks<'_, '_> {
         self.connected
     }
 
-    fn piece(&mut self, text: &[u8], logprobs: Option<&[GufoApiLogprob]>) -> bool {
+    fn piece(
+        &mut self,
+        text: &[u8],
+        logprobs: Option<&[GufoApiLogprob]>,
+        _control: ControlKind,
+    ) -> bool {
         let sent = self.add(text, logprobs);
         self.keep(sent)
     }

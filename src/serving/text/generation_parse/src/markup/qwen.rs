@@ -4,7 +4,7 @@ use crate::args::json_out::{arguments_json, partial_string, prefix};
 use crate::args::python_literals;
 use crate::args::schema::{accepts, resolve, string_only};
 use crate::args::{Argument, Call};
-use crate::config::{Error, Host, QwenParameter, Tool};
+use crate::config::{ControlKind, ControlSpan, Error, Host, QwenParameter, Tool, find_marker};
 use crate::quote::QuoteTracker;
 use crate::text::{NPOS, copy_text, find, trim, try_parse_json, utf8};
 use gufo_json::{Numbers, Value, dump};
@@ -102,6 +102,7 @@ fn interpret(
 #[allow(clippy::too_many_arguments)]
 pub fn parse_calls(
     text: &[u8],
+    base_offset: usize,
     open: &[u8],
     tools: &[Tool],
     calls: &mut Vec<Call>,
@@ -109,6 +110,8 @@ pub fn parse_calls(
     require_schema: bool,
     unenforced: bool,
     partial: bool,
+    strict_tool_open: bool,
+    controls: &[ControlSpan],
     host: &mut dyn Host,
 ) -> Result<(), Error> {
     let mut call_quotes = QuoteTracker::default();
@@ -120,19 +123,31 @@ pub fn parse_calls(
     let mut tracking = false;
     let mut cursor = 0;
     loop {
-        cursor = find(text, open, cursor);
+        cursor = find_marker(
+            text,
+            base_offset,
+            cursor,
+            open,
+            strict_tool_open,
+            ControlKind::ToolOpen,
+            controls,
+        );
         if cursor == NPOS || open.is_empty() {
             return Ok(());
         }
-        if !tracking && checked <= cursor {
-            if memchr::memchr2(b'`', b'~', &text[checked..=cursor]).is_some() {
-                call_quotes.reset(text, origin);
-                tracking = true;
+        let (quoted, unclosed) = if strict_tool_open {
+            // Matched an actual tool-open control token, never quoted prose.
+            (false, false)
+        } else {
+            if !tracking && checked <= cursor {
+                if memchr::memchr2(b'`', b'~', &text[checked..=cursor]).is_some() {
+                    call_quotes.reset(text, origin);
+                    tracking = true;
+                }
+                checked = cursor + 1;
             }
-            checked = cursor + 1;
-        }
-        let quoted = tracking && call_quotes.quoted_at(cursor);
-        let unclosed = tracking && call_quotes.unclosed_at(cursor);
+            (tracking && call_quotes.quoted_at(cursor), tracking && call_quotes.unclosed_at(cursor))
+        };
         if quoted {
             cursor += open.len();
             continue;

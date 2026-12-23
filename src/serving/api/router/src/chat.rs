@@ -19,6 +19,7 @@ use gufo_chat_response::chat::{
     ChatStream, NonStreamingInput, ToolCall, ToolDelta, non_streaming_response, stream_error_sse,
 };
 use gufo_chat_response::responses::{ResponsesConfig, ResponsesOutput};
+use gufo_generation_parse::config::ControlKind;
 use gufo_generation_parse::{Event, Sink, Span};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -342,8 +343,8 @@ struct Follow<'f, 'r, 'w> {
 }
 
 impl Follow<'_, '_, '_> {
-    fn feed(&mut self, text: &[u8]) -> bool {
-        self.parser.feed(text, self.reply).unwrap_or_else(|stop| {
+    fn feed(&mut self, text: &[u8], control: ControlKind) -> bool {
+        self.parser.feed_control(text, control, self.reply).unwrap_or_else(|stop| {
             self.reply.failure = Some(stop);
             false
         })
@@ -355,11 +356,16 @@ impl Listener for Follow<'_, '_, '_> {
         self.reply.begin()
     }
 
-    fn piece(&mut self, text: &[u8], logprobs: Option<&[GufoApiLogprob]>) -> bool {
+    fn piece(
+        &mut self,
+        text: &[u8],
+        logprobs: Option<&[GufoApiLogprob]>,
+        control: ControlKind,
+    ) -> bool {
         if let Err(raised) = self.reply.note(text, logprobs) {
             return self.reply.sent(Err(raised));
         }
-        self.reply.begin() && self.feed(text) && self.reply.rest()
+        self.reply.begin() && self.feed(text, control) && self.reply.rest()
     }
 
     fn progress(&mut self, progress: Progress) -> bool {

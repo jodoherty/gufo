@@ -36,9 +36,11 @@ struct DecodedLogprobs {
 struct TokenPiece {
   std::string_view text;
   const DecodedLogprobs* logprobs{nullptr};
+  std::optional<sampling::TokenId> token_id;
   TokenPiece(std::string_view value,
-             const DecodedLogprobs* probabilities = nullptr)
-      : text(value), logprobs(probabilities) {}
+             const DecodedLogprobs* probabilities = nullptr,
+             std::optional<sampling::TokenId> id = std::nullopt)
+      : text(value), logprobs(probabilities), token_id(id) {}
   TokenPiece(const std::string& value) : text(value) {}
   TokenPiece(const char* value) : text(value) {}
   operator std::string_view() const { return text; }
