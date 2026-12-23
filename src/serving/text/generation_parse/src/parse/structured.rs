@@ -10,9 +10,7 @@ use crate::config::{
 };
 use crate::events::Span;
 use crate::framing::content_before;
-use crate::markers::{
-    earliest, held_prefix, is_prefix, reasoning_tool,
-};
+use crate::markers::{earliest, held_prefix, is_prefix, reasoning_tool};
 use crate::markup::qwen;
 use crate::quote::QuoteTracker;
 use crate::reasoning::{LEADING, after_separator};
@@ -42,7 +40,11 @@ pub fn parse(
     let required = choice == ToolChoice::Required;
     let strict_tool = markup.strict_tool_open;
     let qwen_open = &markup.qwen_open;
-    let mut parsed = Parsed::default();
+    let mut parsed = Parsed {
+        map_text: config.reasoning.repeats
+            && (config.reasoning.strict_open || config.reasoning.strict_close),
+        ..Default::default()
+    };
     let source = raw;
     let mut raw = raw;
     let mut initial = initial;
@@ -95,14 +97,8 @@ pub fn parse(
             NPOS
         };
         if call < end {
-            let call_is_control = is_control_tool_open(
-                raw,
-                call,
-                raw_base,
-                qwen_open,
-                strict_tool,
-                controls,
-            );
+            let call_is_control =
+                is_control_tool_open(raw, call, raw_base, qwen_open, strict_tool, controls);
             if partial && !call_is_control && quotes.unclosed_at(call) {
                 return Ok(parsed);
             }
@@ -123,16 +119,8 @@ pub fn parse(
     let content = if tool_only || held_opener { raw } else { trimmed };
     let content_base = offset_in(source, content);
     quotes.reset(content, 0);
-    let first = earliest(
-        content,
-        content_base,
-        markers,
-        quotes,
-        0,
-        strict_tool,
-        qwen_open,
-        controls,
-    );
+    let first =
+        earliest(content, content_base, markers, quotes, 0, strict_tool, qwen_open, controls);
     if !tools.is_empty()
         && choice != ToolChoice::None
         && (tool_only || first == 0)
@@ -158,14 +146,7 @@ pub fn parse(
     let tool_start = &markup.qwen_open;
     let mut marker = if tool_only { first } else { 0 };
     if tool_only && required && marker == NPOS {
-        let held = held_prefix(
-            content,
-            content.len(),
-            markers,
-            quotes,
-            strict_tool,
-            qwen_open,
-        );
+        let held = held_prefix(content, content.len(), markers, quotes, strict_tool, qwen_open);
         if held > 0 {
             marker = content.len() - held;
         }
@@ -179,7 +160,7 @@ pub fn parse(
         && marker != NPOS
         && (tool_only || starts_tool || is_prefix(content, markers))
     {
-        let mut call = Parsed::default();
+        let mut call = Parsed { map_text: parsed.map_text, ..Default::default() };
         let mut spans = Vec::new();
         qwen::parse_calls(
             content,
@@ -200,8 +181,14 @@ pub fn parse(
             let mut append = |part: &[u8]| -> Result<(), Error> {
                 call.text.try_reserve(part.len())?;
                 call.text.extend_from_slice(part);
-                if track && !part.is_empty() {
-                    call.spans.push(Span { begin: offset_in(source, part), size: part.len() });
+                if !part.is_empty() {
+                    let begin = offset_in(source, part);
+                    if call.map_text {
+                        call.text_map.push(Span { begin, size: part.len() });
+                    }
+                    if track {
+                        call.spans.push(Span { begin, size: part.len() });
+                    }
                 }
                 Ok(())
             };
@@ -233,14 +220,8 @@ pub fn parse(
             if unfinished != NPOS {
                 unfinished -= cursor;
             } else if !enforce_required && required {
-                let held = held_prefix(
-                    content,
-                    content.len(),
-                    markers,
-                    quotes,
-                    strict_tool,
-                    qwen_open,
-                );
+                let held =
+                    held_prefix(content, content.len(), markers, quotes, strict_tool, qwen_open);
                 if held > 0 {
                     // Wraps as C++ size_t does when the held bytes start
                     // before `cursor`; the stop then falls before it.
@@ -267,14 +248,8 @@ pub fn parse(
                 cursor > 0,
             ))?;
         }
-        let marker_is_control = is_control_tool_open(
-            content,
-            marker,
-            content_base,
-            qwen_open,
-            strict_tool,
-            controls,
-        );
+        let marker_is_control =
+            is_control_tool_open(content, marker, content_base, qwen_open, strict_tool, controls);
         if call.calls.is_empty()
             && marker != NPOS
             && !marker_is_control

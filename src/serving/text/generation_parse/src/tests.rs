@@ -1131,17 +1131,9 @@ fn strict_reasoning_close_ignores_literal_close_tag_in_thinking() {
             controls.push(ControlSpan { begin, size: bytes.len(), kind });
         }
     }
-    let parsed = parse(
-        &raw,
-        &cfg,
-        &controls,
-        false,
-        false,
-        false,
-        &mut QuoteTracker::default(),
-        &mut Stub,
-    )
-    .unwrap();
+    let parsed =
+        parse(&raw, &cfg, &controls, false, false, false, &mut QuoteTracker::default(), &mut Stub)
+            .unwrap();
     assert_eq!(parsed.reasoning, b"Discussing `<think>`/`</think>` tokens in diff.");
     assert_eq!(parsed.text, b"Answer text. More.");
 }
@@ -1178,17 +1170,9 @@ fn strict_tool_open_ignores_literal_marker_and_unclosed_backtick() {
             controls.push(ControlSpan { begin, size: bytes.len(), kind });
         }
     }
-    let parsed = parse(
-        &raw,
-        &cfg,
-        &controls,
-        false,
-        false,
-        false,
-        &mut QuoteTracker::default(),
-        &mut Stub,
-    )
-    .unwrap();
+    let parsed =
+        parse(&raw, &cfg, &controls, false, false, false, &mut QuoteTracker::default(), &mut Stub)
+            .unwrap();
     assert_eq!(parsed.reasoning, b"Checking `</think>` and `<tool_call>`.");
     assert_eq!(parsed.text, b"Prose with unclosed backtick (`<tool_call> example.\n");
     assert_eq!(parsed.calls.len(), 1);
@@ -1228,34 +1212,18 @@ fn bpe_merged_tool_open_recovers_when_closed_by_tool_close_control() {
             controls.push(ControlSpan { begin, size: bytes.len(), kind });
         }
     }
-    let parsed = parse(
-        &raw,
-        &cfg,
-        &controls,
-        false,
-        false,
-        false,
-        &mut QuoteTracker::default(),
-        &mut Stub,
-    )
-    .unwrap();
+    let parsed =
+        parse(&raw, &cfg, &controls, false, false, false, &mut QuoteTracker::default(), &mut Stub)
+            .unwrap();
     assert_eq!(parsed.reasoning, b"Checking `</think>` and `");
     assert_eq!(parsed.text, b"");
     assert_eq!(parsed.calls.len(), 1);
     assert_eq!(parsed.calls[0].name, "weather");
 
     // Without `ControlKind::ToolClose`, the same subword text stays reasoning.
-    let no_close = parse(
-        &raw,
-        &cfg,
-        &[],
-        false,
-        false,
-        false,
-        &mut QuoteTracker::default(),
-        &mut Stub,
-    )
-    .unwrap();
+    let no_close =
+        parse(&raw, &cfg, &[], false, false, false, &mut QuoteTracker::default(), &mut Stub)
+            .unwrap();
     assert!(no_close.calls.is_empty());
 }
 
@@ -1359,16 +1327,160 @@ fn structured_mode_preserves_reasoning_close_in_json_content() {
             controls.push(ControlSpan { begin, size: bytes.len(), kind });
         }
     }
-    let parsed = parse(
-        &raw,
-        &cfg,
-        &controls,
-        false,
-        false,
-        false,
-        &mut QuoteTracker::default(),
-        &mut Stub,
-    )
-    .unwrap();
+    let parsed =
+        parse(&raw, &cfg, &controls, false, false, false, &mut QuoteTracker::default(), &mut Stub)
+            .unwrap();
     assert_eq!(parsed.text, br#"{"text":"before </think> after"}"#);
+}
+
+fn control_input(
+    pieces: &[(&[u8], crate::config::ControlKind)],
+) -> (Vec<u8>, Vec<crate::config::ControlSpan>) {
+    let mut raw = Vec::new();
+    let mut controls = Vec::new();
+    for &(bytes, kind) in pieces {
+        let begin = raw.len();
+        raw.extend_from_slice(bytes);
+        if kind != crate::config::ControlKind::None {
+            controls.push(crate::config::ControlSpan { begin, size: bytes.len(), kind });
+        }
+    }
+    (raw, controls)
+}
+
+#[test]
+fn strict_repeated_reasoning_requires_control_markers() {
+    use crate::config::ControlKind;
+    use crate::parse::parse;
+    use crate::quote::QuoteTracker;
+
+    let mut cfg = config(Initial::Auto, ToolChoice::Auto, false);
+    cfg.reasoning.repeats = true;
+    cfg.reasoning.strict_open = true;
+    cfg.reasoning.strict_close = true;
+
+    let literal = b"Answer.<think>Again.</think>More.";
+    let parsed =
+        parse(literal, &cfg, &[], false, false, false, &mut QuoteTracker::default(), &mut Stub)
+            .unwrap();
+    assert!(parsed.reasoning.is_empty());
+    assert_eq!(parsed.text, literal);
+
+    let pieces: &[(&[u8], ControlKind)] = &[
+        (b"Answer.", ControlKind::None),
+        (b"<think>", ControlKind::ReasoningOpen),
+        (b"Again.", ControlKind::None),
+        (b"</think>", ControlKind::ReasoningClose),
+        (b"More.", ControlKind::None),
+    ];
+    let (raw, controls) = control_input(pieces);
+    let parsed =
+        parse(&raw, &cfg, &controls, false, false, false, &mut QuoteTracker::default(), &mut Stub)
+            .unwrap();
+    assert_eq!(parsed.reasoning, b"Again.");
+    assert_eq!(parsed.text, b"Answer.More.");
+
+    let (streamed, error) = run_controls(&cfg, pieces, false);
+    assert_eq!(error, None);
+    assert_eq!(streamed[0], r#"reasoning "Again.""#);
+    assert_eq!(streamed[1], r#"content "Answer.More.""#);
+}
+
+#[test]
+fn tool_recovery_trims_reasoning_when_auto_has_leading_whitespace() {
+    use crate::config::ControlKind;
+    use crate::parse::parse;
+    use crate::quote::QuoteTracker;
+
+    let mut cfg = config(Initial::Auto, ToolChoice::Auto, false);
+    cfg.reasoning.strict_open = true;
+    cfg.reasoning.strict_close = true;
+    cfg.markup.strict_tool_open = true;
+    let pieces: &[(&[u8], ControlKind)] = &[
+        (b"  ", ControlKind::None),
+        (b"<think>", ControlKind::ReasoningOpen),
+        (b"Checking `</think>` and `<", ControlKind::None),
+        (b"tool_call>", ControlKind::None),
+        (br#"{"name":"weather","arguments":{"city":"Paris"}}"#, ControlKind::None),
+        (b"</tool_call>", ControlKind::ToolClose),
+    ];
+    let (raw, controls) = control_input(pieces);
+    let parsed =
+        parse(&raw, &cfg, &controls, false, false, false, &mut QuoteTracker::default(), &mut Stub)
+            .unwrap();
+    assert_eq!(parsed.reasoning, b"Checking `</think>` and `");
+    assert_eq!(parsed.calls.len(), 1);
+    assert_eq!(parsed.calls[0].name, "weather");
+}
+
+#[test]
+fn strict_repeated_reasoning_survives_native_call_filtering() {
+    use crate::config::ControlKind;
+
+    let mut cfg = config(Initial::Auto, ToolChoice::Auto, true);
+    cfg.reasoning.repeats = true;
+    cfg.reasoning.strict_open = true;
+    cfg.reasoning.strict_close = true;
+    cfg.track_spans = false;
+    let pieces: &[(&[u8], ControlKind)] = &[
+        (b"<think>", ControlKind::ReasoningOpen),
+        (b" Plan. ", ControlKind::None),
+        (b"</think>", ControlKind::ReasoningClose),
+        (b"Checking.", ControlKind::None),
+        ("<call:weather>city=«Paris»;</call>".as_bytes(), ControlKind::None),
+        (b"<think>", ControlKind::None),
+        (b"Literal.", ControlKind::None),
+        (b"</think>", ControlKind::None),
+        (b"<think>", ControlKind::ReasoningOpen),
+        (b"Again.", ControlKind::None),
+        (b"</think>", ControlKind::ReasoningClose),
+        (b"Done.", ControlKind::None),
+    ];
+    let (streamed, error) = run_controls(&cfg, pieces, false);
+    assert_eq!(error, None, "{streamed:?}");
+    assert!(!streamed[0].contains("Literal"), "{streamed:?}");
+    assert!(streamed[0].contains("Again"), "{streamed:?}");
+    assert!(streamed[1].contains("Literal"), "{streamed:?}");
+}
+
+#[test]
+fn streaming_control_span_accounts_for_pending_malformed_utf8() {
+    let mut cfg = config(Initial::Reasoning, ToolChoice::Auto, false);
+    cfg.reasoning.strict_close = true;
+    let pieces: &[(&[u8], crate::config::ControlKind)] = &[
+        (b"Reason", crate::config::ControlKind::None),
+        (b"\xE2", crate::config::ControlKind::None),
+        (b"</think>", crate::config::ControlKind::ReasoningClose),
+        (b"Answer", crate::config::ControlKind::None),
+    ];
+    let (streamed, error) = run_controls(&cfg, pieces, false);
+    assert_eq!(error, None, "{streamed:?}");
+    assert_eq!(streamed[0], format!("reasoning {:?}", "Reason\u{fffd}"));
+    assert_eq!(streamed[1], r#"content "Answer""#);
+}
+
+#[test]
+fn repeated_reasoning_still_strips_unmatched_duplicate_close() {
+    use crate::config::ControlKind;
+    use crate::parse::parse;
+    use crate::quote::QuoteTracker;
+
+    let mut cfg = config(Initial::Auto, ToolChoice::Auto, false);
+    cfg.reasoning.repeats = true;
+    cfg.reasoning.strict_open = true;
+    cfg.reasoning.strict_close = true;
+    let pieces: &[(&[u8], ControlKind)] = &[
+        (b"<think>", ControlKind::ReasoningOpen),
+        (b"Plan.", ControlKind::None),
+        (b"</think>", ControlKind::ReasoningClose),
+        (b"Answer.", ControlKind::None),
+        (b"</think>", ControlKind::ReasoningClose),
+        (b"More.", ControlKind::None),
+    ];
+    let (raw, controls) = control_input(pieces);
+    let parsed =
+        parse(&raw, &cfg, &controls, false, false, false, &mut QuoteTracker::default(), &mut Stub)
+            .unwrap();
+    assert_eq!(parsed.reasoning, b"Plan.");
+    assert_eq!(parsed.text, b"Answer.More.");
 }

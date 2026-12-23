@@ -95,8 +95,7 @@ JsonConstraint::State JsonConstraint::Advance(const State& state,
 }
 
 JsonConstraint::State JsonConstraint::Advance(const State& state,
-                                              unsigned char byte,
-                                              bool control,
+                                              unsigned char byte, bool control,
                                               bool strict_close,
                                               bool strict_tool) const {
   State next;

@@ -10,7 +10,7 @@ use crate::events::{Event, Sink, Span};
 use crate::parse::{emit_final, parse};
 use crate::quote::QuoteTracker;
 use crate::stream::Stream;
-use crate::stream::utf8::Decoder;
+use crate::stream::utf8::decode_with_controls;
 use gufo_ffi::guard_or;
 use std::ffi::{c_int, c_void};
 
@@ -700,12 +700,11 @@ pub unsafe fn parse_whole_controls(
 ) -> Result<(), Error> {
     // SAFETY: the caller's config is valid during this call.
     let config = unsafe { decode(raw) }?;
-    let mut decoded = Vec::new();
-    Decoder::default().push(bytes, true, &mut decoded)?;
+    let (decoded, controls) = decode_with_controls(bytes, controls)?;
     let parsed = parse(
         &decoded,
         &config,
-        controls,
+        &controls,
         enforce_required,
         false,
         config.track_spans,

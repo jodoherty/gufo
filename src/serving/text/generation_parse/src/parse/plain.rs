@@ -1,7 +1,7 @@
 //! Unconstrained output (`ParseGeneration`): an optional reasoning phase,
 //! then content with calls of the request's dialect.
 
-use super::{Parsed, append_spans, copy, rebase, set_text};
+use super::{Parsed, append_spans, copy, push_text_span, rebase, set_text};
 use crate::config::{
     Config, ControlKind, ControlSpan, Error, Host, Initial, ToolChoice, Unsatisfied, control_at,
     find_marker, is_control_tool_open,
@@ -35,19 +35,32 @@ pub(crate) fn strip_duplicate_reasoning_close(
     }
     let full = std::mem::take(&mut parsed.text);
     let old_spans = std::mem::take(&mut parsed.spans);
+    let old_map = std::mem::take(&mut parsed.text_map);
     let mut out = Vec::new();
     out.try_reserve(full.len())?;
     let mut cursor = 0;
+    let mut reasoning_open = false;
     for span in &controls[idx..] {
         if span.begin >= abs_end {
             break;
         }
+        if span.kind == ControlKind::ReasoningOpen {
+            reasoning_open = true;
+            continue;
+        }
         if span.kind == ControlKind::ReasoningClose {
+            if reasoning_open {
+                // This close belongs to a later thought. `later_thoughts`
+                // needs it to delimit that thought.
+                reasoning_open = false;
+                continue;
+            }
             let rel = span.begin - text_base_offset;
             if rel >= cursor && full[rel..].starts_with(close) {
                 if rel > cursor {
                     out.extend_from_slice(&full[cursor..rel]);
                     append_spans(&mut parsed.spans, &old_spans, cursor, rel - cursor);
+                    append_spans(&mut parsed.text_map, &old_map, cursor, rel - cursor);
                 }
                 cursor = rel + close.len();
             }
@@ -56,6 +69,7 @@ pub(crate) fn strip_duplicate_reasoning_close(
     if cursor < full.len() {
         out.extend_from_slice(&full[cursor..]);
         append_spans(&mut parsed.spans, &old_spans, cursor, full.len() - cursor);
+        append_spans(&mut parsed.text_map, &old_map, cursor, full.len() - cursor);
     }
     parsed.text = out;
     Ok(())
@@ -107,6 +121,7 @@ pub(crate) fn recover_tool_close_calls(
             false,
             false,
             false,
+            false,
             controls,
             host,
         )?;
@@ -119,18 +134,20 @@ pub(crate) fn recover_tool_close_calls(
                     .any(|c| c.kind == ControlKind::ToolClose && c.begin + c.size == abs_end)
             });
         if ends_at_control_close {
-            // Trim the call markup out of `parsed.text` or `parsed.reasoning`.
-            if !parsed.text.is_empty() {
-                let rel = find(&parsed.text, open, 0);
-                if rel != NPOS {
-                    let old_spans = std::mem::take(&mut parsed.spans);
-                    append_spans(&mut parsed.spans, &old_spans, 0, rel);
-                    parsed.text.truncate(rel);
-                }
-            } else if !parsed.reasoning.is_empty() {
-                let rel = find(&parsed.reasoning, open, 0);
-                if rel != NPOS {
-                    parsed.reasoning = copy(trim(&parsed.reasoning[..rel]))?;
+            // Trim the call markup from whichever phase contains the opener.
+            // In Auto mode with leading whitespace, `text` can be nonempty
+            // even when the recovered call is still in `reasoning`.
+            let text_rel = find(&parsed.text, open, 0);
+            if text_rel != NPOS {
+                let old_spans = std::mem::take(&mut parsed.spans);
+                let old_map = std::mem::take(&mut parsed.text_map);
+                append_spans(&mut parsed.spans, &old_spans, 0, text_rel);
+                append_spans(&mut parsed.text_map, &old_map, 0, text_rel);
+                parsed.text.truncate(text_rel);
+            } else {
+                let reasoning_rel = find(&parsed.reasoning, open, 0);
+                if reasoning_rel != NPOS {
+                    parsed.reasoning = copy(trim(&parsed.reasoning[..reasoning_rel]))?;
                 }
             }
             parsed.calls = calls;
@@ -167,7 +184,11 @@ pub fn parse(
     let strict_tool = markup.strict_tool_open;
     let qwen_open = &markup.qwen_open;
     quotes.reset(raw, 0);
-    let mut parsed = Parsed::default();
+    let mut parsed = Parsed {
+        map_text: config.reasoning.repeats
+            && (config.reasoning.strict_open || config.reasoning.strict_close),
+        ..Default::default()
+    };
     let mut content = raw;
     let mut text_base_offset = base_offset;
     let mut reasoning_call_context: &[u8] = &[];
@@ -177,16 +198,7 @@ pub fn parse(
     let tool_marker = |text: &[u8], text_base: usize, quotes: &mut QuoteTracker| {
         quotes.reset(text, 0);
         if recognize {
-            earliest(
-                text,
-                text_base,
-                markers,
-                quotes,
-                0,
-                strict_tool,
-                qwen_open,
-                controls,
-            )
+            earliest(text, text_base, markers, quotes, 0, strict_tool, qwen_open, controls)
         } else {
             NPOS
         }
@@ -261,8 +273,7 @@ pub fn parse(
                     base_offset + leading,
                     ControlKind::ReasoningOpen,
                     reasoning.strict_open,
-                )
-            {
+                ) {
                 leading
             } else {
                 NPOS
@@ -295,12 +306,12 @@ pub fn parse(
                         set_text(&mut parsed, &content[..think_start], raw, track)?;
                         parsed.text.try_reserve(remaining.len())?;
                         parsed.text.extend_from_slice(remaining);
-                        if track && !remaining.is_empty() {
-                            parsed.spans.push(crate::events::Span {
-                                begin: offset_in(raw, remaining),
-                                size: remaining.len(),
-                            });
-                        }
+                        push_text_span(
+                            &mut parsed,
+                            offset_in(raw, remaining),
+                            remaining.len(),
+                            track,
+                        );
                         text_base_offset = remaining_base.saturating_sub(think_start);
                     } else {
                         text_base_offset = remaining_base;
@@ -325,12 +336,12 @@ pub fn parse(
                             !marker_is_control && quotes.unclosed_at(marker);
                         parsed.text.try_reserve(remaining.len() - marker)?;
                         parsed.text.extend_from_slice(&remaining[marker..]);
-                        if track {
-                            parsed.spans.push(crate::events::Span {
-                                begin: offset_in(raw, remaining) + marker,
-                                size: remaining.len() - marker,
-                            });
-                        }
+                        push_text_span(
+                            &mut parsed,
+                            offset_in(raw, remaining) + marker,
+                            remaining.len() - marker,
+                            track,
+                        );
                         text_base_offset =
                             (reasoning_call_base + marker).saturating_sub(think_start);
                     }
@@ -443,6 +454,7 @@ pub fn parse(
             } else {
                 parsed.text.clear();
                 parsed.spans.clear();
+                parsed.text_map.clear();
             }
             parsed.reasoning = copy(substr(reasoning_call_context, 0, end))?;
             return Ok(parsed);
@@ -467,20 +479,26 @@ pub fn parse(
             // directly after a call is removed, as for Qwen calls (#383).
             let full = std::mem::take(&mut parsed.text);
             let old_spans = std::mem::take(&mut parsed.spans);
+            let old_map = std::mem::take(&mut parsed.text_map);
             let mut text = Vec::new();
-            let mut append =
-                |part: &[u8], spans: &mut Vec<crate::events::Span>| -> Result<(), Error> {
-                    text.try_reserve(part.len())?;
-                    text.extend_from_slice(part);
-                    if !part.is_empty() {
-                        append_spans(spans, &old_spans, offset_in(&full, part), part.len());
-                    }
-                    Ok(())
-                };
+            let mut append = |part: &[u8],
+                              spans: &mut Vec<crate::events::Span>,
+                              map: &mut Vec<crate::events::Span>|
+             -> Result<(), Error> {
+                text.try_reserve(part.len())?;
+                text.extend_from_slice(part);
+                if !part.is_empty() {
+                    let offset = offset_in(&full, part);
+                    append_spans(spans, &old_spans, offset, part.len());
+                    append_spans(map, &old_map, offset, part.len());
+                }
+                Ok(())
+            };
             let quotes = &*quotes;
             append(
                 content_before(&full, 0, marker, closers, envelope, quotes, tools, false),
                 &mut parsed.spans,
+                &mut parsed.text_map,
             )?;
             let mut cursor = marker;
             for &(begin, end) in &spans {
@@ -496,6 +514,7 @@ pub fn parse(
                         cursor > marker,
                     ),
                     &mut parsed.spans,
+                    &mut parsed.text_map,
                 )?;
                 cursor = marker + end;
             }
@@ -511,14 +530,8 @@ pub fn parse(
                     controls,
                 );
                 if unfinished == NPOS && !enforce_required && required {
-                    let held = held_prefix(
-                        &full,
-                        full.len(),
-                        markers,
-                        quotes,
-                        strict_tool,
-                        qwen_open,
-                    );
+                    let held =
+                        held_prefix(&full, full.len(), markers, quotes, strict_tool, qwen_open);
                     if held > 0 {
                         unfinished = full.len() - held;
                     }
@@ -528,6 +541,7 @@ pub fn parse(
                         &full, cursor, unfinished, closers, envelope, quotes, tools, true,
                     ),
                     &mut parsed.spans,
+                    &mut parsed.text_map,
                 )?;
             }
             parsed.text = text;
@@ -548,12 +562,16 @@ pub fn parse(
             false,
         );
         let mut spans = Vec::new();
+        let mut map = Vec::new();
         if !part.is_empty() {
-            append_spans(&mut spans, &parsed.spans, offset_in(&parsed.text, part), part.len());
+            let offset = offset_in(&parsed.text, part);
+            append_spans(&mut spans, &parsed.spans, offset, part.len());
+            append_spans(&mut map, &parsed.text_map, offset, part.len());
         }
         let part = copy(part)?;
         parsed.text = part;
         parsed.spans = spans;
+        parsed.text_map = map;
     }
     if reasoning.strict_close {
         strip_duplicate_reasoning_close(&mut parsed, text_base_offset, &reasoning.close, controls)?;

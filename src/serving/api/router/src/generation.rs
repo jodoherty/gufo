@@ -11,9 +11,7 @@ use gufo_chat_request::completion::Completion;
 use gufo_chat_response::{Metrics, read_metrics};
 use gufo_ffi::guard;
 use gufo_generation_parse::config::{ControlKind, ControlSpan, Unsatisfied};
-use gufo_generation_parse::{
-    Error, GufoGeneration, GufoGenerationControlSpan, Sink, decode_control, parse_whole_controls,
-};
+use gufo_generation_parse::{Error, GufoGeneration, Sink, decode_control, parse_whole_controls};
 use gufo_http_server::GufoHttpSliceView;
 use std::ffi::c_void;
 
@@ -121,11 +119,6 @@ impl<'g> Generated<'g> {
     /// A completion's token counts as JSON.
     pub fn usage(&self) -> &'g [u8] {
         bytes(&self.0.usage)
-    }
-
-    pub fn controls(&self) -> &'g [GufoGenerationControlSpan] {
-        // SAFETY: the interface's contract.
-        unsafe { gufo_ffi::input(self.0.controls, self.0.control_count) }.unwrap_or_default()
     }
 
     pub fn metrics(&self) -> Option<Metrics> {
@@ -311,7 +304,9 @@ impl<'a> Generation<'a> {
                 .unwrap_or_default()
         });
         let mut controls = Vec::new();
-        controls.try_reserve(raw_controls.len()).map_err(|_| Stop::Threw(crate::memory::no_memory()))?;
+        controls
+            .try_reserve(raw_controls.len())
+            .map_err(|_| Stop::Threw(crate::memory::no_memory()))?;
         for span in raw_controls {
             let kind = decode_control(span.kind).map_err(|error| self.parse_stop(error))?;
             if kind != ControlKind::None {

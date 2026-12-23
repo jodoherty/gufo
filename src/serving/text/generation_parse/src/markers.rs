@@ -43,7 +43,14 @@ pub fn earliest(
             {
                 let candidate = next - tag_offset;
                 if strict_tool_open && !qwen_open.is_empty() && marker.as_slice() == qwen_open {
-                    if is_control_tool_open(full, candidate, base_offset, qwen_open, strict_tool_open, controls) {
+                    if is_control_tool_open(
+                        full,
+                        candidate,
+                        base_offset,
+                        qwen_open,
+                        strict_tool_open,
+                        controls,
+                    ) {
                         return candidate;
                     }
                     continue;
@@ -71,25 +78,11 @@ pub fn reasoning_tool(
     qwen_open: &[u8],
     controls: &[ControlSpan],
 ) -> usize {
-    let mut found = earliest(
-        full,
-        base_offset,
-        markers,
-        quotes,
-        from,
-        strict_tool_open,
-        qwen_open,
-        controls,
-    );
+    let mut found =
+        earliest(full, base_offset, markers, quotes, from, strict_tool_open, qwen_open, controls);
     while found != NPOS {
-        let is_control = is_control_tool_open(
-            full,
-            found,
-            base_offset,
-            qwen_open,
-            strict_tool_open,
-            controls,
-        );
+        let is_control =
+            is_control_tool_open(full, found, base_offset, qwen_open, strict_tool_open, controls);
         if is_control || !quotes.unclosed_at(found) {
             break;
         }
@@ -127,9 +120,9 @@ pub fn held_prefix(
     let maximum = end.min(maximum_marker.saturating_sub(1));
     for length in (1..=maximum).rev() {
         let suffix = &full[end - length..end];
-        if markers.iter().any(|marker|
-            !(strict_qwen && marker.as_slice() == qwen_open) && marker.starts_with(suffix))
-            && !quotes.quoted_at(end - length)
+        if markers.iter().any(|marker| {
+            !(strict_qwen && marker.as_slice() == qwen_open) && marker.starts_with(suffix)
+        }) && !quotes.quoted_at(end - length)
         {
             return length;
         }

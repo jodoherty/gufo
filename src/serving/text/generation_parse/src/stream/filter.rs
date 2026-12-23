@@ -9,13 +9,11 @@ use crate::config::{
 };
 use crate::events::{Event, Sink, Span};
 use crate::framing::{HeadScan, content_before, hold};
-use crate::markers::{
-    earliest, held_prefix, is_prefix, reasoning_tool,
-};
+use crate::markers::{earliest, held_prefix, is_prefix, reasoning_tool};
 use crate::parse::append_spans;
 use crate::quote::{Provisional, QuoteTracker};
 use crate::reasoning::after_separator;
-use crate::text::{NPOS, find, find_byte, is_space, offset_in, trim};
+use crate::text::{NPOS, find_byte, is_space, offset_in, trim};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -392,15 +390,24 @@ impl Filter {
         sink: &mut dyn Sink,
     ) -> Result<(), Error> {
         let start = self.raw.len();
-        self.decoder.push(bytes, last, &mut self.raw)?;
+        let offsets = if control != ControlKind::None {
+            Some(self.decoder.push_with_offsets(bytes, last, &mut self.raw)?)
+        } else {
+            self.decoder.push(bytes, last, &mut self.raw)?;
+            None
+        };
         self.ended = last;
-        if control != ControlKind::None && self.raw.len() > start {
-            self.controls.try_reserve(1)?;
-            self.controls.push(ControlSpan {
-                begin: start,
-                size: self.raw.len() - start,
-                kind: control,
-            });
+        if control != ControlKind::None
+            && self.raw.len() > start
+            && let Some(offsets) = offsets
+            && let (Some(&first), Some(&last)) = (offsets.first(), offsets.last())
+        {
+            let begin = start + first;
+            let end = start + last;
+            if end > begin {
+                self.controls.try_reserve(1)?;
+                self.controls.push(ControlSpan { begin, size: end - begin, kind: control });
+            }
         }
         let piece = &self.raw[start..];
         self.quotes.append(piece);
@@ -935,7 +942,8 @@ impl Filter {
                 let tail = if reasoning.starts_with(&self.emitted.reasoning) {
                     crate::parse::copy(&reasoning[self.emitted.reasoning.len()..])?
                 } else {
-                    let later = thoughts(&self.hidden, config)?;
+                    let hidden_offset = self.raw.len() - self.hidden.len();
+                    let later = thoughts(&self.hidden, hidden_offset, &self.controls, config)?;
                     if reasoning.ends_with(&later) { later } else { Vec::new() }
                 };
                 if !tail.is_empty() {
@@ -992,7 +1000,12 @@ impl Filter {
 }
 
 /// The thoughts `text` opens, each trimmed, as the final parse collects them.
-fn thoughts(text: &[u8], config: &Config) -> Result<Vec<u8>, Error> {
+fn thoughts(
+    text: &[u8],
+    base_offset: usize,
+    controls: &[ControlSpan],
+    config: &Config,
+) -> Result<Vec<u8>, Error> {
     let open = &config.reasoning.open;
     let close = &config.reasoning.close;
     let mut out = Vec::new();
@@ -1001,12 +1014,28 @@ fn thoughts(text: &[u8], config: &Config) -> Result<Vec<u8>, Error> {
     }
     let mut at = 0;
     loop {
-        let opener = find(text, open, at);
+        let opener = find_marker(
+            text,
+            base_offset,
+            at,
+            open,
+            config.reasoning.strict_open,
+            ControlKind::ReasoningOpen,
+            controls,
+        );
         if opener == NPOS {
             return Ok(out);
         }
         let begin = opener + open.len();
-        let end = find(text, close, begin);
+        let end = find_marker(
+            text,
+            base_offset,
+            begin,
+            close,
+            config.reasoning.strict_close,
+            ControlKind::ReasoningClose,
+            controls,
+        );
         let thought = trim(&text[begin..if end == NPOS { text.len() } else { end }]);
         out.try_reserve(thought.len())?;
         out.extend_from_slice(thought);

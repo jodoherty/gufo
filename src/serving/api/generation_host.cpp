@@ -232,7 +232,8 @@ struct GufoApiGeneration {
   std::string timings;
   std::string log_details;
   GufoChatMetrics metrics{};
-  TextGenerationBackend::GenerationRequest::ControlTokens control_tokens{};
+  gufo::server::TextGenerationBackend::GenerationRequest::ControlTokens
+      control_tokens{};
   bool strict_controls{false};
   std::vector<GufoGenerationControlSpan> control_spans;
 };
@@ -323,7 +324,8 @@ void Run(GufoApiGeneration& generation, const GufoApiGenerationEvents* events,
         [&](const TokenPiece& piece) {
           const auto control =
               generation.strict_controls
-                  ? ClassifyControlToken(piece.token_id, generation.control_tokens)
+                  ? ClassifyControlToken(piece.token_id,
+                                         generation.control_tokens)
                   : GenerationControl::kNone;
           const auto raw_control = static_cast<std::uint32_t>(control);
           if (piece.logprobs == nullptr)
@@ -453,10 +455,12 @@ GufoApiStarted StartGeneration(TextGenerationBackend& backend,
       .tools = chat.tools,
       .track_spans = observe,
       .buffered = !decoded.stream && !observe,
-      .strict_reasoning_open = generation->strict_controls &&
-                               generation->control_tokens.reasoning_open.has_value(),
-      .strict_reasoning_close = generation->strict_controls &&
-                                generation->control_tokens.reasoning_close.has_value(),
+      .strict_reasoning_open =
+          generation->strict_controls &&
+          generation->control_tokens.reasoning_open.has_value(),
+      .strict_reasoning_close =
+          generation->strict_controls &&
+          generation->control_tokens.reasoning_close.has_value(),
       .strict_tool_open = generation->strict_controls &&
                           generation->control_tokens.tool_open.has_value(),
   });

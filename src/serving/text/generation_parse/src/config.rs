@@ -26,7 +26,10 @@ pub struct ControlSpan {
 /// Whether `kind` applies at `abs_pos`: always when `strict` is false,
 /// otherwise only when a span of `kind` starts there.
 pub fn control_at(
-    controls: &[ControlSpan], abs_pos: usize, kind: ControlKind, strict: bool,
+    controls: &[ControlSpan],
+    abs_pos: usize,
+    kind: ControlKind,
+    strict: bool,
 ) -> bool {
     !strict || has_control_at(controls, abs_pos, kind)
 }

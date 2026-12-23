@@ -483,7 +483,7 @@ public:
         [this](std::uint32_t id) {
           const bool stop = tok_->IsStop(id);
           return sampling::ConstraintVocabulary::Piece{
-              stop ? std::string{} : PieceOf(id), stop};
+              stop ? std::string{} : PieceOf(id), stop, tok_->IsSpecial(id)};
         });
   }
   [[nodiscard]] std::string ToolDialectId() const override {

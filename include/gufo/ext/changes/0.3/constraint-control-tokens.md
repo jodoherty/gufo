@@ -8,6 +8,10 @@ control tokens from JSON and tool-argument data positions while admitting them
 at structural framing and reasoning positions (`WithReasoning`, `WithTools`,
 `WithoutTools`).
 
+`sampling::detail::kControl` and `sampling::detail::kSymbolMask`
+(`src/runtime/constraint/json_constraint_limits.hpp`) define the control bit
+and the mask used to index grammar symbols.
+
 `sampling::JsonSchemaLexeme` (`src/runtime/constraint/json_schema_lexeme.hpp`)
 adds virtual `AdvanceControl` (defaulting to `Advance`) so reasoning and
 prose-to-tool transitions only fire on control tokens when the vocabulary

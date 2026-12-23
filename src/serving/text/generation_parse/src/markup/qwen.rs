@@ -6,7 +6,7 @@ use crate::args::schema::{accepts, resolve, string_only};
 use crate::args::{Argument, Call};
 use crate::config::{ControlKind, ControlSpan, Error, Host, QwenParameter, Tool, find_marker};
 use crate::quote::QuoteTracker;
-use crate::text::{NPOS, copy_text, find, trim, try_parse_json, utf8};
+use crate::text::{NPOS, copy_text, trim, try_parse_json, utf8};
 use gufo_json::{Numbers, Value, dump};
 
 /// The schema's exact key. A declared key with surrounding spaces is

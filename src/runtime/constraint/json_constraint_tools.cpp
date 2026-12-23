@@ -41,21 +41,6 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
                     &syntax);
 }
 
-std::shared_ptr<const JsonConstraint> JsonConstraint::WithoutTools(
-    ToolFormat format, std::string_view end) {
-  return BuildTools(nullptr, {}, false, false,
-                    format == ToolFormat::kJson ? nullptr : &Syntax(format),
-                    /*forbid_calls=*/true, end);
-}
-
-std::shared_ptr<const JsonConstraint> JsonConstraint::WithoutTools(
-    const ToolSyntax& syntax, std::string_view end) {
-  if (syntax.open.empty())
-    Invalid("a tool syntax needs an open literal");
-  return BuildTools(nullptr, {}, false, false, &syntax, /*forbid_calls=*/true,
-                    end);
-}
-
 // Without a syntax, calls use the JSON envelope a non-native model is
 // instructed to write.
 std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
