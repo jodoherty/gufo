@@ -7,7 +7,7 @@ use crate::config::{
     Unsatisfied,
 };
 use crate::events::{Event, Sink, Span};
-use crate::parse::{emit_final, parse_with_controls};
+use crate::parse::{emit_final, parse};
 use crate::quote::QuoteTracker;
 use crate::stream::Stream;
 use crate::stream::utf8::Decoder;
@@ -702,7 +702,7 @@ pub unsafe fn parse_whole_controls(
     let config = unsafe { decode(raw) }?;
     let mut decoded = Vec::new();
     Decoder::default().push(bytes, true, &mut decoded)?;
-    let parsed = parse_with_controls(
+    let parsed = parse(
         &decoded,
         &config,
         controls,

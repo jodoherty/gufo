@@ -7,7 +7,7 @@ pub mod utf8;
 
 use crate::config::{Config, ControlKind, Error, Host};
 use crate::events::Sink;
-use crate::parse::{emit_final, parse_with_controls};
+use crate::parse::{emit_final, parse};
 use crate::quote::QuoteTracker;
 use filter::Filter;
 use tool_deltas::ToolDeltas;
@@ -71,7 +71,7 @@ impl Stream {
     ) -> Result<(), Error> {
         self.filter.push_control(bytes, control, false, &self.config, sink)?;
         if !self.config.buffered && self.filter.in_tools() && self.config.markup.native {
-            let generated = parse_with_controls(
+            let generated = parse(
                 self.filter.raw(),
                 &self.config,
                 self.filter.controls(),
@@ -100,7 +100,7 @@ impl Stream {
         }
         self.done = true;
         self.filter.push(&[], true, &self.config, sink)?;
-        let generated = parse_with_controls(
+        let generated = parse(
             self.filter.raw(),
             &self.config,
             self.filter.controls(),

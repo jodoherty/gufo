@@ -293,8 +293,7 @@ std::vector<std::uint8_t> ConstraintVocabulary::Allowed(
   // Numeric predicates retain their scalar text; strings use compact lexer/DFA
   // states. Walk numeric branches with depth-bounded scratch rather than
   // allocating a 256-way transition table for every vocabulary prefix.
-  const bool strict_close = StrictClose(grammar);
-  const bool strict_tool = StrictTool(grammar);
+  const auto [strict_close, strict_tool] = StrictFlags(grammar);
   auto direct = [&](auto&& self, std::uint32_t node,
                     const JsonConstraint::State& current) -> void {
     if (++work > kMaxWork)
@@ -369,8 +368,7 @@ JsonConstraint::State ConstraintVocabulary::Accept(
     return state;
   if (piece.stop || piece.text.empty())
     throw ConstraintRuntimeError("invalid token accepted by JSON constraint");
-  const bool strict_close = StrictClose(grammar);
-  const bool strict_tool = StrictTool(grammar);
+  const auto [strict_close, strict_tool] = StrictFlags(grammar);
   auto next = state;
   for (unsigned char byte : piece.text)
     next =
@@ -392,8 +390,7 @@ bool ConstraintVocabulary::Allows(const JsonConstraint& grammar,
     return grammar.automatic_tools_ && grammar.Complete(state);
   if (piece.control && !grammar.AllowsControl(state))
     return false;
-  const bool strict_close = StrictClose(grammar);
-  const bool strict_tool = StrictTool(grammar);
+  const auto [strict_close, strict_tool] = StrictFlags(grammar);
   auto next = state;
   for (const unsigned char byte : piece.text) {
     next =

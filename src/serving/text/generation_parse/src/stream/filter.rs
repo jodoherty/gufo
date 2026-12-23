@@ -5,12 +5,12 @@
 
 use super::utf8::Decoder;
 use crate::config::{
-    Config, ControlKind, ControlSpan, Error, Initial, Mode, find_marker, has_control_at,
+    Config, ControlKind, ControlSpan, Error, Initial, Mode, control_at, find_marker,
 };
 use crate::events::{Event, Sink, Span};
 use crate::framing::{HeadScan, content_before, hold};
 use crate::markers::{
-    earliest_with_controls, held_prefix_with_controls, is_prefix, reasoning_tool_with_controls,
+    earliest, held_prefix, is_prefix, reasoning_tool,
 };
 use crate::parse::append_spans;
 use crate::quote::{Provisional, QuoteTracker};
@@ -286,15 +286,20 @@ impl Filter {
         (extent + more).min(self.pending.len())
     }
 
+    /// Earliest `ReasoningClose` control token in `raw` at or after `offset`.
+    fn next_control_close(&self, offset: usize, close: &[u8]) -> usize {
+        find_marker(&self.raw, 0, offset, close, true, ControlKind::ReasoningClose, &self.controls)
+    }
+
     /// The earliest call marker in `pending` outside quoted prose, as
-    /// `earliest_with_controls` finds it, searching each byte once.
+    /// `earliest` finds it, searching each byte once.
     fn earliest_marker(&mut self, config: &Config, markers: &[Vec<u8>]) -> usize {
         let from = self.pending_offset().max(self.scanned.markers);
         #[cfg(test)]
         {
             self.searched += self.raw.len() - from;
         }
-        let found = earliest_with_controls(
+        let found = earliest(
             &self.raw,
             0,
             markers,
@@ -423,12 +428,12 @@ impl Filter {
             }
             if !open.is_empty()
                 && self.pending.starts_with(open)
-                && (!config.reasoning.strict_open
-                    || has_control_at(
-                        &self.controls,
-                        self.pending_offset(),
-                        ControlKind::ReasoningOpen,
-                    ))
+                && control_at(
+                    &self.controls,
+                    self.pending_offset(),
+                    ControlKind::ReasoningOpen,
+                    config.reasoning.strict_open,
+                )
             {
                 self.pending.drain(..open.len());
             }
@@ -508,12 +513,12 @@ impl Filter {
             if view.is_empty() {
                 return Ok(false);
             }
-            let open_ok = !config.reasoning.strict_open
-                || has_control_at(
-                    &self.controls,
-                    self.pending_offset() + skipped,
-                    ControlKind::ReasoningOpen,
-                );
+            let open_ok = control_at(
+                &self.controls,
+                self.pending_offset() + skipped,
+                ControlKind::ReasoningOpen,
+                config.reasoning.strict_open,
+            );
             if !config.reasoning.strict_open && !open.is_empty() && open.starts_with(view) {
                 if view == open.as_slice() {
                     self.state = State::Thinking;
@@ -555,7 +560,7 @@ impl Filter {
             let found = if !self.recognize_tools {
                 NPOS
             } else if self.raw_content {
-                reasoning_tool_with_controls(
+                reasoning_tool(
                     &self.raw,
                     0,
                     thinking_markers,
@@ -566,7 +571,7 @@ impl Filter {
                     &self.controls,
                 )
             } else {
-                earliest_with_controls(
+                earliest(
                     &self.raw,
                     0,
                     thinking_markers,
@@ -599,7 +604,7 @@ impl Filter {
                 self.trim_reasoning_separator = true;
             } else {
                 let mut held = if self.recognize_tools {
-                    held_prefix_with_controls(
+                    held_prefix(
                         &self.raw,
                         self.raw.len(),
                         thinking_markers,
@@ -647,15 +652,7 @@ impl Filter {
                 && !self.pending.is_empty()
             {
                 let offset = self.pending_offset();
-                let dup = find_marker(
-                    &self.raw,
-                    0,
-                    offset,
-                    close,
-                    true,
-                    ControlKind::ReasoningClose,
-                    &self.controls,
-                );
+                let dup = self.next_control_close(offset, close);
                 if dup != NPOS {
                     let rel = dup - offset;
                     if rel == 0 {
@@ -684,15 +681,7 @@ impl Filter {
                 thought = NPOS;
             }
             if config.reasoning.strict_close && !close.is_empty() {
-                let dup = find_marker(
-                    &self.raw,
-                    0,
-                    offset,
-                    close,
-                    true,
-                    ControlKind::ReasoningClose,
-                    &self.controls,
-                );
+                let dup = self.next_control_close(offset, close);
                 if dup != NPOS {
                     let dup_rel = dup - offset;
                     if (marker == NPOS || dup_rel < marker)
@@ -759,7 +748,7 @@ impl Filter {
                 return Ok(false);
             }
             let held = if self.recognize_tools {
-                held_prefix_with_controls(
+                held_prefix(
                     &self.raw,
                     self.raw.len(),
                     &markup.markers,
@@ -848,7 +837,7 @@ impl Filter {
                 self.tool_mode = true;
                 return Ok(false);
             }
-            let held = held_prefix_with_controls(
+            let held = held_prefix(
                 &self.raw,
                 self.raw.len(),
                 markers,
@@ -883,7 +872,7 @@ impl Filter {
             let content_base = self.pending_offset() + offset_in(&self.pending, content);
             // Positions in `content` are read against the response's quote
             // state, as the C++ filter read them.
-            let first = earliest_with_controls(
+            let first = earliest(
                 content,
                 content_base,
                 markers,

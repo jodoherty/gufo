@@ -18,33 +18,23 @@ bool JsonConstraint::AllowsControl(const State& state) const {
   });
 }
 
-bool ConstraintVocabulary::StrictClose(
+std::pair<bool, bool> ConstraintVocabulary::StrictFlags(
     const JsonConstraint& grammar) const noexcept {
-  if (grammar.reasoning_close_.empty() || control_tokens_.empty())
-    return false;
+  bool strict_close = false;
+  bool strict_tool = false;
   for (const auto token : control_tokens_) {
-    if (pieces_[token].text == grammar.reasoning_close_)
-      return true;
+    const auto& text = pieces_[token].text;
+    if (!strict_close && !grammar.reasoning_close_.empty() &&
+        text == grammar.reasoning_close_)
+      strict_close = true;
+    if (!strict_tool && text.size() >= 2 &&
+        (grammar.tool_open_marker_.starts_with(text) ||
+         grammar.reasoning_tool_prefix_.starts_with(text)))
+      strict_tool = true;
+    if (strict_close && strict_tool)
+      break;
   }
-  return false;
-}
-
-bool ConstraintVocabulary::StrictTool(
-    const JsonConstraint& grammar) const noexcept {
-  if (control_tokens_.empty())
-    return false;
-  const auto has_prefix = [&](std::string_view marker) {
-    if (marker.empty())
-      return false;
-    for (const auto token : control_tokens_) {
-      const auto& text = pieces_[token].text;
-      if (text.size() >= 2 && marker.starts_with(text))
-        return true;
-    }
-    return false;
-  };
-  return has_prefix(grammar.tool_open_marker_) ||
-         has_prefix(grammar.reasoning_tool_prefix_);
+  return {strict_close, strict_tool};
 }
 
 std::string JsonConstraint::ForcedPrefix(const State& state,

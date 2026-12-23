@@ -12,9 +12,11 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "src/formats/json/cpp/json.hpp"
+#include "src/runtime/constraint/json_constraint_limits.hpp"
 #include "src/runtime/constraint/json_schema_lexeme.hpp"
 
 namespace gufo::sampling {
@@ -263,13 +265,12 @@ public:
   [[nodiscard]] const std::string& prompt() const { return prompt_; }
 
 private:
-  static constexpr std::uint32_t kTerminal = 1U << 31;
-  static constexpr std::uint32_t kLexeme = 1U << 30;
-  static constexpr std::uint32_t kArguments = 1U << 29;
-  static constexpr std::uint32_t kControl = 1U << 28;
-  static constexpr std::uint32_t kLeaf = kTerminal | kLexeme;
-  static constexpr std::uint32_t kSymbolMask =
-      ~(kTerminal | kLexeme | kArguments | kControl);
+  static constexpr std::uint32_t kTerminal = detail::kTerminal;
+  static constexpr std::uint32_t kLexeme = detail::kLexeme;
+  static constexpr std::uint32_t kArguments = detail::kArguments;
+  static constexpr std::uint32_t kControl = detail::kControl;
+  static constexpr std::uint32_t kLeaf = detail::kLeaf;
+  static constexpr std::uint32_t kSymbolMask = detail::kSymbolMask;
   JsonConstraint() = default;
   friend class JsonConstraintCompiler;
   friend class ConstraintVocabulary;
@@ -358,8 +359,10 @@ public:
 
 private:
   friend struct TokenConstraint;
-  [[nodiscard]] bool StrictClose(const JsonConstraint& grammar) const noexcept;
-  [[nodiscard]] bool StrictTool(const JsonConstraint& grammar) const noexcept;
+  /// Whether the vocabulary supplies a control token for the grammar's
+  /// reasoning-close and prose-to-tool transitions.
+  [[nodiscard]] std::pair<bool, bool> StrictFlags(
+      const JsonConstraint& grammar) const noexcept;
   struct Node {
     std::uint32_t child{UINT32_MAX};
     std::uint32_t sibling{UINT32_MAX};

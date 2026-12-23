@@ -3,11 +3,11 @@
 
 use super::{Parsed, append_spans, copy, rebase, set_text};
 use crate::config::{
-    Config, ControlKind, ControlSpan, Error, Host, Initial, ToolChoice, Unsatisfied, find_marker,
-    has_control_at,
+    Config, ControlKind, ControlSpan, Error, Host, Initial, ToolChoice, Unsatisfied, control_at,
+    find_marker, is_control_tool_open,
 };
 use crate::framing::content_before;
-use crate::markers::{earliest_with_controls, held_prefix_with_controls};
+use crate::markers::{earliest, held_prefix};
 use crate::markup::{dialect, qwen};
 use crate::quote::QuoteTracker;
 use crate::reasoning::{LEADING, after_separator};
@@ -177,7 +177,7 @@ pub fn parse(
     let tool_marker = |text: &[u8], text_base: usize, quotes: &mut QuoteTracker| {
         quotes.reset(text, 0);
         if recognize {
-            earliest_with_controls(
+            earliest(
                 text,
                 text_base,
                 markers,
@@ -196,8 +196,12 @@ pub fn parse(
         Initial::Reasoning => {
             if !reasoning.open.is_empty()
                 && content.starts_with(&reasoning.open)
-                && (!reasoning.strict_open
-                    || has_control_at(controls, base_offset, ControlKind::ReasoningOpen))
+                && control_at(
+                    controls,
+                    base_offset,
+                    ControlKind::ReasoningOpen,
+                    reasoning.strict_open,
+                )
             {
                 content = &content[reasoning.open.len()..];
             }
@@ -225,10 +229,14 @@ pub fn parse(
                 }
                 reasoning_call_context = content;
                 reasoning_call_base = content_base;
-                let marker_is_control = strict_tool
-                    && !qwen_open.is_empty()
-                    && content[marker..].starts_with(qwen_open)
-                    && has_control_at(controls, content_base + marker, ControlKind::ToolOpen);
+                let marker_is_control = is_control_tool_open(
+                    content,
+                    marker,
+                    content_base,
+                    qwen_open,
+                    strict_tool,
+                    controls,
+                );
                 unfinished_reasoning_quote = !marker_is_control && quotes.unclosed_at(marker);
                 text_base_offset = content_base + marker;
                 set_text(&mut parsed, &content[marker..], raw, track)?;
@@ -248,8 +256,12 @@ pub fn parse(
             let think_start = if !reasoning.open.is_empty()
                 && leading != NPOS
                 && content[leading..].starts_with(&reasoning.open)
-                && (!reasoning.strict_open
-                    || has_control_at(controls, base_offset + leading, ControlKind::ReasoningOpen))
+                && control_at(
+                    controls,
+                    base_offset + leading,
+                    ControlKind::ReasoningOpen,
+                    reasoning.strict_open,
+                )
             {
                 leading
             } else {
@@ -301,14 +313,14 @@ pub fn parse(
                     if marker != NPOS {
                         reasoning_call_context = remaining;
                         reasoning_call_base = base_offset + think_content_start;
-                        let marker_is_control = strict_tool
-                            && !qwen_open.is_empty()
-                            && remaining[marker..].starts_with(qwen_open)
-                            && has_control_at(
-                                controls,
-                                reasoning_call_base + marker,
-                                ControlKind::ToolOpen,
-                            );
+                        let marker_is_control = is_control_tool_open(
+                            remaining,
+                            marker,
+                            reasoning_call_base,
+                            qwen_open,
+                            strict_tool,
+                            controls,
+                        );
                         unfinished_reasoning_quote =
                             !marker_is_control && quotes.unclosed_at(marker);
                         parsed.text.try_reserve(remaining.len() - marker)?;
@@ -342,7 +354,7 @@ pub fn parse(
     }
 
     quotes.reset(&parsed.text, 0);
-    let marker = earliest_with_controls(
+    let marker = earliest(
         &parsed.text,
         text_base_offset,
         markers,
@@ -353,10 +365,14 @@ pub fn parse(
         controls,
     );
     if choice != ToolChoice::None && !tools.is_empty() && marker != NPOS {
-        let marker_is_control = strict_tool
-            && !qwen_open.is_empty()
-            && parsed.text[marker..].starts_with(qwen_open)
-            && has_control_at(controls, text_base_offset + marker, ControlKind::ToolOpen);
+        let marker_is_control = is_control_tool_open(
+            &parsed.text,
+            marker,
+            text_base_offset,
+            qwen_open,
+            strict_tool,
+            controls,
+        );
         if partial
             && (unfinished_reasoning_quote || (!marker_is_control && quotes.unclosed_at(marker)))
         {
@@ -484,7 +500,7 @@ pub fn parse(
                 cursor = marker + end;
             }
             if !spans.is_empty() {
-                let mut unfinished = earliest_with_controls(
+                let mut unfinished = earliest(
                     &full,
                     text_base_offset,
                     markers,
@@ -495,7 +511,7 @@ pub fn parse(
                     controls,
                 );
                 if unfinished == NPOS && !enforce_required && required {
-                    let held = held_prefix_with_controls(
+                    let held = held_prefix(
                         &full,
                         full.len(),
                         markers,

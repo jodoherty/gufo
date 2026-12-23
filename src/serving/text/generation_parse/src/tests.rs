@@ -1037,6 +1037,7 @@ fn a_typed_dialect_keeps_its_string_flags() {
         assert_eq!(error.is_none(), complete, "{text}");
         assert_eq!(whole[2], format!(r#"tools [("t", "{arguments}", {complete})]"#), "{text}");
     }
+}
 
 fn run_controls(
     config: &Config,
@@ -1101,7 +1102,7 @@ fn run_controls(
 #[test]
 fn strict_reasoning_close_ignores_literal_close_tag_in_thinking() {
     use crate::config::{ControlKind, ControlSpan};
-    use crate::parse::parse_with_controls;
+    use crate::parse::parse;
     use crate::quote::QuoteTracker;
 
     let mut cfg = config(Initial::Reasoning, ToolChoice::Auto, false);
@@ -1130,7 +1131,7 @@ fn strict_reasoning_close_ignores_literal_close_tag_in_thinking() {
             controls.push(ControlSpan { begin, size: bytes.len(), kind });
         }
     }
-    let parsed = parse_with_controls(
+    let parsed = parse(
         &raw,
         &cfg,
         &controls,
@@ -1148,7 +1149,7 @@ fn strict_reasoning_close_ignores_literal_close_tag_in_thinking() {
 #[test]
 fn strict_tool_open_ignores_literal_marker_and_unclosed_backtick() {
     use crate::config::{ControlKind, ControlSpan};
-    use crate::parse::parse_with_controls;
+    use crate::parse::parse;
     use crate::quote::QuoteTracker;
 
     let mut cfg = config(Initial::Reasoning, ToolChoice::Auto, false);
@@ -1177,7 +1178,7 @@ fn strict_tool_open_ignores_literal_marker_and_unclosed_backtick() {
             controls.push(ControlSpan { begin, size: bytes.len(), kind });
         }
     }
-    let parsed = parse_with_controls(
+    let parsed = parse(
         &raw,
         &cfg,
         &controls,
@@ -1197,7 +1198,7 @@ fn strict_tool_open_ignores_literal_marker_and_unclosed_backtick() {
 #[test]
 fn bpe_merged_tool_open_recovers_when_closed_by_tool_close_control() {
     use crate::config::{ControlKind, ControlSpan};
-    use crate::parse::parse_with_controls;
+    use crate::parse::parse;
     use crate::quote::QuoteTracker;
 
     let mut cfg = config(Initial::Reasoning, ToolChoice::Auto, false);
@@ -1227,7 +1228,7 @@ fn bpe_merged_tool_open_recovers_when_closed_by_tool_close_control() {
             controls.push(ControlSpan { begin, size: bytes.len(), kind });
         }
     }
-    let parsed = parse_with_controls(
+    let parsed = parse(
         &raw,
         &cfg,
         &controls,
@@ -1244,7 +1245,7 @@ fn bpe_merged_tool_open_recovers_when_closed_by_tool_close_control() {
     assert_eq!(parsed.calls[0].name, "weather");
 
     // Without `ControlKind::ToolClose`, the same subword text stays reasoning.
-    let no_close = parse_with_controls(
+    let no_close = parse(
         &raw,
         &cfg,
         &[],
@@ -1329,7 +1330,7 @@ fn unenforced_dialect_values_keep_the_call() {
 #[test]
 fn structured_mode_preserves_reasoning_close_in_json_content() {
     use crate::config::{ControlKind, ControlSpan, Mode};
-    use crate::parse::parse_with_controls;
+    use crate::parse::parse;
     use crate::quote::QuoteTracker;
 
     let mut cfg = config(Initial::Content, ToolChoice::None, false);
@@ -1358,7 +1359,7 @@ fn structured_mode_preserves_reasoning_close_in_json_content() {
             controls.push(ControlSpan { begin, size: bytes.len(), kind });
         }
     }
-    let parsed = parse_with_controls(
+    let parsed = parse(
         &raw,
         &cfg,
         &controls,

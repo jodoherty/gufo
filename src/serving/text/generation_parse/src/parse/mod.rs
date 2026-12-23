@@ -74,23 +74,10 @@ pub(crate) fn copy(bytes: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 /// Parses the response `raw` (decoded UTF-8) as the mode of `config` does
-/// (`StreamingGeneration`). `partial` admits an unfinished trailing call
-/// when the dialect is native.
-pub fn parse(
-    raw: &[u8],
-    config: &Config,
-    enforce_required: bool,
-    partial: bool,
-    track: bool,
-    quotes: &mut QuoteTracker,
-    host: &mut dyn Host,
-) -> Result<Parsed, Error> {
-    parse_with_controls(raw, config, &[], enforce_required, partial, track, quotes, host)
-}
-
-/// As `parse`, with sorted control-token spans in `raw`.
+/// (`StreamingGeneration`), with sorted control-token spans in `raw`.
+/// `partial` admits an unfinished trailing call when the dialect is native.
 #[allow(clippy::too_many_arguments)]
-pub fn parse_with_controls(
+pub fn parse(
     raw: &[u8],
     config: &Config,
     controls: &[ControlSpan],

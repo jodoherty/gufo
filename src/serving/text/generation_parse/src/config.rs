@@ -23,6 +23,31 @@ pub struct ControlSpan {
     pub kind: ControlKind,
 }
 
+/// Whether `kind` applies at `abs_pos`: always when `strict` is false,
+/// otherwise only when a span of `kind` starts there.
+pub fn control_at(
+    controls: &[ControlSpan], abs_pos: usize, kind: ControlKind, strict: bool,
+) -> bool {
+    !strict || has_control_at(controls, abs_pos, kind)
+}
+
+/// Whether `text[pos..]` opens a Qwen call with a real `ToolOpen` control
+/// token at `base_offset + pos`. Always false when `strict` is false.
+pub fn is_control_tool_open(
+    text: &[u8],
+    pos: usize,
+    base_offset: usize,
+    qwen_open: &[u8],
+    strict: bool,
+    controls: &[ControlSpan],
+) -> bool {
+    strict
+        && !qwen_open.is_empty()
+        && pos < text.len()
+        && text[pos..].starts_with(qwen_open)
+        && has_control_at(controls, base_offset + pos, ControlKind::ToolOpen)
+}
+
 /// Returns whether `[abs_pos, ...)` is a control token of `kind` in `controls`
 /// (sorted by `begin`).
 pub fn has_control_at(controls: &[ControlSpan], abs_pos: usize, kind: ControlKind) -> bool {
