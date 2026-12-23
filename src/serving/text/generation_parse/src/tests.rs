@@ -1325,3 +1325,49 @@ fn unenforced_dialect_values_keep_the_call() {
     assert_eq!(error, Some(Error::UnsafeStream));
     assert_eq!(out[2], r#"tools [("t", "{", false)]"#);
 }
+
+#[test]
+fn structured_mode_preserves_reasoning_close_in_json_content() {
+    use crate::config::{ControlKind, ControlSpan, Mode};
+    use crate::parse::parse_with_controls;
+    use crate::quote::QuoteTracker;
+
+    let mut cfg = config(Initial::Content, ToolChoice::None, false);
+    cfg.mode = Mode::Structured;
+    cfg.reasoning.strict_close = true;
+
+    let pieces: &[(&[u8], ControlKind)] = &[
+        (br#"{"text":"before "#, ControlKind::None),
+        (b"</think>", ControlKind::ReasoningClose),
+        (br#" after"}"#, ControlKind::None),
+    ];
+    let (streamed, error) = run_controls(&cfg, pieces, false);
+    assert_eq!(error, None);
+    let content: String = streamed
+        .iter()
+        .filter_map(|line| line.strip_prefix("content \"")?.strip_suffix('"'))
+        .collect();
+    assert_eq!(content, r#"{\"text\":\"before </think> after\"}"#);
+
+    let mut raw = Vec::new();
+    let mut controls = Vec::new();
+    for &(bytes, kind) in pieces {
+        let begin = raw.len();
+        raw.extend_from_slice(bytes);
+        if kind != ControlKind::None {
+            controls.push(ControlSpan { begin, size: bytes.len(), kind });
+        }
+    }
+    let parsed = parse_with_controls(
+        &raw,
+        &cfg,
+        &controls,
+        false,
+        false,
+        false,
+        &mut QuoteTracker::default(),
+        &mut Stub,
+    )
+    .unwrap();
+    assert_eq!(parsed.text, br#"{"text":"before </think> after"}"#);
+}

@@ -105,7 +105,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     check_capacity(1, 0, 0);
     Sequence bytes;
     for (unsigned char byte : text)
-      bytes.push_back(kTerminal | byte);
+      bytes.push_back(kTerminal | kControl | byte);
     const auto id = static_cast<std::uint32_t>(grammar->rules_.size());
     grammar->rules_.push_back({std::move(bytes)});
     return id;
@@ -129,8 +129,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     std::bitset<256> indentation;
     indentation.set(' ');
     indentation.set('\t');
-    const auto indent =
-        static_cast<std::uint32_t>(kTerminal | grammar->classes_.size());
+    const auto indent = static_cast<std::uint32_t>(kTerminal | kControl |
+                                                   grammar->classes_.size());
     grammar->classes_.push_back(indentation);
     auto padding = static_cast<std::uint32_t>(grammar->rules_.size());
     grammar->rules_.push_back({{}});
@@ -168,7 +168,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
         if (transitions[matched].none() ||
             (matched == marker.size() && target == UINT32_MAX))
           continue;
-        const auto terminal = kTerminal | grammar->classes_.size();
+        const auto terminal = kTerminal | kControl | grammar->classes_.size();
         grammar->classes_.push_back(transitions[matched]);
         grammar->rules_[base + prefix].push_back(
             {static_cast<std::uint32_t>(terminal),
@@ -180,6 +180,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     return base;
   };
   const auto prose = plain_answer && !forbid_calls ? text(calls) : UINT32_MAX;
+  if (prose != UINT32_MAX && marker.size() >= 2) {
+    grammar->tool_open_marker_ = std::string(marker);
+    grammar->prose_base_ = prose;
+    grammar->prose_enter_ = prose + 1;
+  }
   if (forbid_calls) {
     // Text whose automaton never completes the marker; a complete
     // `forbid_end` ends it. The states are the proper prefixes of both
@@ -214,7 +219,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
         transitions[base + static_cast<std::uint32_t>(next)].set(byte);
       }
       for (const auto& [target, bytes] : transitions) {
-        const auto terminal = kTerminal | grammar->classes_.size();
+        const auto terminal = kTerminal | kControl | grammar->classes_.size();
         grammar->classes_.push_back(bytes);
         grammar->rules_[base + state].push_back(
             {static_cast<std::uint32_t>(terminal), target});
@@ -317,12 +322,12 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     for (auto rule : arguments->rules_) {
       for (auto& sequence : rule)
         for (auto& symbol : sequence)
-          symbol = (symbol & kTerminal)
-                       ? kTerminal | ((symbol & ~kTerminal) + classes)
-                   : (symbol & kLexeme)
-                       ? kLexeme | ((symbol & ~kLexeme) + lexemes)
+          symbol = (symbol & kTerminal) ? (symbol & (kTerminal | kControl)) |
+                                              ((symbol & kSymbolMask) + classes)
+                   : (symbol & kLexeme) ? (symbol & (kLexeme | kControl)) |
+                                              ((symbol & kSymbolMask) + lexemes)
                    : (symbol & kArguments)
-                       ? kArguments | ((symbol & ~kArguments) + argument_sets)
+                       ? kArguments | ((symbol & kSymbolMask) + argument_sets)
                        : symbol + rules;
       grammar->rules_.push_back(std::move(rule));
     }

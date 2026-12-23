@@ -12,7 +12,10 @@ constexpr std::size_t kMaxRules = 262144;
 constexpr std::uint32_t kTerminal = 1U << 31;
 constexpr std::uint32_t kLexeme = 1U << 30;
 constexpr std::uint32_t kArguments = 1U << 29;
+constexpr std::uint32_t kControl = 1U << 28;
 constexpr std::uint32_t kLeaf = kTerminal | kLexeme;
+constexpr std::uint32_t kSymbolMask =
+    ~(kTerminal | kLexeme | kArguments | kControl);
 // Work units for compiling one schema: everything the compiler does for it
 // shares them (json_schema_work.hpp). A unit is one to three nanoseconds; the
 // weights below keep the memory of a compile near 100 MiB.

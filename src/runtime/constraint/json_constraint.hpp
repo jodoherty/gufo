@@ -263,6 +263,13 @@ public:
   [[nodiscard]] const std::string& prompt() const { return prompt_; }
 
 private:
+  static constexpr std::uint32_t kTerminal = 1U << 31;
+  static constexpr std::uint32_t kLexeme = 1U << 30;
+  static constexpr std::uint32_t kArguments = 1U << 29;
+  static constexpr std::uint32_t kControl = 1U << 28;
+  static constexpr std::uint32_t kLeaf = kTerminal | kLexeme;
+  static constexpr std::uint32_t kSymbolMask =
+      ~(kTerminal | kLexeme | kArguments | kControl);
   JsonConstraint() = default;
   friend class JsonConstraintCompiler;
   friend class ConstraintVocabulary;
@@ -277,6 +284,11 @@ private:
       const json::Value& schema, bool strict, const ToolSyntax& syntax,
       JsonSchemaRegexCache& regex_cache);
   State Expand(State state, std::size_t* steps = nullptr) const;
+  State Advance(const State& state, unsigned char byte, bool control,
+                bool strict_close = false, bool strict_tool = false) const;
+  // Whether any active leaf in `state` is structural framing or reasoning
+  // markup that may match a control token.
+  bool AllowsControl(const State& state) const;
   // Whether `state` is still in the WithReasoning phase, or its opener.
   bool InReasoning(const State& state) const;
   std::vector<Rule> rules_;
@@ -293,11 +305,20 @@ private:
   std::string prompt_;
   bool stop_only_when_complete_{true};
   bool automatic_tools_{false};
+  std::string reasoning_close_;
   std::string reasoning_tool_prefix_;
+  std::string tool_open_marker_;
   std::uint32_t reasoning_tool_root_{0};
   // WithReasoning's rules and lexemes are numbered from these on.
   std::uint32_t reasoning_rules_{UINT32_MAX};
   std::uint32_t reasoning_lexemes_{UINT32_MAX};
+  // Entry states of the byte-level reasoning-close and prose-to-tool automata.
+  // When the vocabulary supplies a control token for the delimiter, ordinary
+  // BPE tokens stay at *_base_ instead of entering *_enter_.
+  std::uint32_t reasoning_close_base_{UINT32_MAX};
+  std::uint32_t reasoning_close_enter_{UINT32_MAX};
+  std::uint32_t prose_base_{UINT32_MAX};
+  std::uint32_t prose_enter_{UINT32_MAX};
   // What the schemas took to compile, an upper bound for the grammar's size.
   std::uint64_t work_{0};
 };
@@ -307,6 +328,10 @@ public:
   struct Piece {
     std::string text;
     bool stop{false};
+    /// Special/control vocabulary entry (e.g. `</think>`, `<tool_call>`).
+    /// Admitted only at structural framing or reasoning positions, never inside
+    /// JSON or tool-argument data.
+    bool control{false};
   };
   using Reader = std::function<Piece(std::uint32_t)>;
   explicit ConstraintVocabulary(std::uint32_t size, const Reader& reader);
@@ -333,6 +358,8 @@ public:
 
 private:
   friend struct TokenConstraint;
+  [[nodiscard]] bool StrictClose(const JsonConstraint& grammar) const noexcept;
+  [[nodiscard]] bool StrictTool(const JsonConstraint& grammar) const noexcept;
   struct Node {
     std::uint32_t child{UINT32_MAX};
     std::uint32_t sibling{UINT32_MAX};
@@ -342,6 +369,7 @@ private:
   std::vector<Node> trie_{1};
   std::vector<Piece> pieces_;
   std::vector<std::uint32_t> next_token_;
+  std::vector<std::uint32_t> control_tokens_;
   std::vector<std::uint32_t> reasoning_boundary_tokens_;
   std::size_t max_token_bytes_{0};
 };

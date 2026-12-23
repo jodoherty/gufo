@@ -16,6 +16,7 @@
 #include "src/runtime/constraint/json_schema_lexeme.hpp"
 
 namespace gufo::sampling {
+using detail::kControl;
 using detail::kLexeme;
 using detail::kTerminal;
 
@@ -43,14 +44,15 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
       return found->second;
   }
   auto grammar = std::shared_ptr<JsonConstraint>(new JsonConstraint(*answer));
+  grammar->reasoning_close_ = std::string(close);
   grammar->reasoning_rules_ = static_cast<std::uint32_t>(answer->rules_.size());
   grammar->reasoning_lexemes_ =
       static_cast<std::uint32_t>(answer->lexemes_.size());
   if (!answer->reasoning_tool_prefix_.empty()) {
     using End = JsonSchemaLexeme::ReasoningEnd;
     const auto lexeme = [&](End end) {
-      const auto id =
-          static_cast<std::uint32_t>(kLexeme | grammar->lexemes_.size());
+      const auto id = static_cast<std::uint32_t>(kLexeme | kControl |
+                                                 grammar->lexemes_.size());
       grammar->lexemes_.push_back(JsonSchemaLexeme::Reasoning(
           answer->reasoning_tool_prefix_, end, std::string(close)));
       return id;
@@ -85,7 +87,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
         if (transitions[matched].none() ||
             (strict && prefix >= strict && matched != prefix + 1))
           continue;
-        const auto terminal = kTerminal | grammar->classes_.size();
+        const auto terminal = kTerminal | kControl | grammar->classes_.size();
         grammar->classes_.push_back(transitions[matched]);
         grammar->rules_[base + prefix].push_back(
             {static_cast<std::uint32_t>(terminal),
@@ -93,6 +95,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
                  ? answer->root_
                  : base + static_cast<std::uint32_t>(matched)});
       }
+    }
+    if (close.size() >= 2) {
+      grammar->reasoning_close_base_ = base;
+      grammar->reasoning_close_enter_ = base + 1;
     }
     grammar->root_ = base;
   }
@@ -102,7 +108,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
     // directly.
     Sequence opened;
     for (const unsigned char byte : open)
-      opened.push_back(kTerminal | byte);
+      opened.push_back(kTerminal | kControl | byte);
     opened.push_back(grammar->root_);
     if (open_required)
       grammar->rules_.push_back({std::move(opened)});

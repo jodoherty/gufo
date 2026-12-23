@@ -272,7 +272,7 @@ pub fn parse(
             && !required
         {
             set_text(&mut parsed, raw, source, track)?;
-            if reasoning.strict_close {
+            if tool_only && reasoning.strict_close {
                 strip_duplicate_reasoning_close(
                     &mut parsed,
                     offset_in(source, raw),
@@ -287,7 +287,7 @@ pub fn parse(
             return Err(Error::ToolChoiceUnsatisfied(Unsatisfied::NotCompleted));
         }
         call.reasoning = parsed.reasoning;
-        if reasoning.strict_close {
+        if tool_only && reasoning.strict_close {
             strip_duplicate_reasoning_close(&mut call, content_base, &reasoning.close, controls)?;
         }
         return Ok(call);
@@ -304,7 +304,7 @@ pub fn parse(
         raw
     };
     set_text(&mut parsed, text, source, track)?;
-    if reasoning.strict_close {
+    if tool_only && reasoning.strict_close {
         strip_duplicate_reasoning_close(
             &mut parsed,
             offset_in(source, text),

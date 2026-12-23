@@ -1452,3 +1452,205 @@ TEST_CASE("TestNativeRequestMaskReuse") {
   // and force another full-vocabulary traversal on a warm cache hit.
   assert(binding.Allowed(initial) == first);
 }
+
+TEST_CASE("TestControlTokensExcludedFromData") {
+  // Vocabulary with both single-token control entries and ordinary BPE pieces
+  // that can spell the same bytes.
+  const std::vector<ConstraintVocabulary::Piece> pieces = {
+      /*0*/ {"<think>", false, true},
+      /*1*/ {"</think>", false, true},
+      /*2*/ {"<tool_call>", false, true},
+      /*3*/ {"</tool_call>", false, true},
+      /*4*/ {"<", false, false},
+      /*5*/ {"/", false, false},
+      /*6*/ {"think", false, false},
+      /*7*/ {"tool", false, false},
+      /*8*/ {"_call", false, false},
+      /*9*/ {">", false, false},
+      /*10*/ {"{", false, false},
+      /*11*/ {"}", false, false},
+      /*12*/ {"\"", false, false},
+      /*13*/ {":", false, false},
+      /*14*/ {"text", false, false},
+      /*15*/ {"\n", false, false},
+      /*16*/ {"function", false, false},
+      /*17*/ {"=", false, false},
+      /*18*/ {"emit", false, false},
+      /*19*/ {"parameter", false, false},
+      /*20*/ {"ok", false, false},
+      /*21*/ {"", true, false},
+  };
+  constexpr std::uint32_t kThinkOpen = 0;
+  constexpr std::uint32_t kThinkClose = 1;
+  constexpr std::uint32_t kToolOpen = 2;
+  constexpr std::uint32_t kToolClose = 3;
+  constexpr std::uint32_t kLt = 4;
+  constexpr std::uint32_t kStop = 21;
+  const ConstraintVocabulary vocab(
+      static_cast<std::uint32_t>(pieces.size()),
+      [&](std::uint32_t id) { return pieces[id]; });
+
+  auto advance_bytes = [](const JsonConstraint& grammar,
+                          JsonConstraint::State state, std::string_view text) {
+    for (unsigned char byte : text) {
+      state = grammar.Advance(state, byte);
+      assert(!state.empty());
+    }
+    return state;
+  };
+
+  // 1. Pure JSON schema: control tokens are never admitted inside string data,
+  // even when a `const` spells them verbatim.
+  const auto schema = parse(R"({
+    "type": "object",
+    "properties": {
+      "text": {"type": "string", "const": "</think><tool_call>"}
+    },
+    "required": ["text"],
+    "additionalProperties": false
+  })");
+  const auto json_grammar = JsonConstraint::Compile(schema, true, false);
+  const auto at_const =
+      advance_bytes(*json_grammar, json_grammar->Start(), R"({"text":")");
+  const auto json_mask = vocab.Allowed(*json_grammar, at_const);
+  assert(json_mask[kThinkClose] == 0);
+  assert(!vocab.Allows(*json_grammar, at_const, kThinkClose));
+  assert(json_mask[kLt] == 1);
+  bool rejected = false;
+  try {
+    (void)vocab.Accept(*json_grammar, at_const, kThinkClose);
+  } catch (const std::runtime_error&) {
+    rejected = true;
+  }
+  assert(rejected);
+
+  const auto forced_const = json_grammar->ForcedPrefix(at_const);
+  assert(forced_const == R"(</think><tool_call>")");
+  const auto forced_tokens =
+      vocab.TokenizeForcedPrefix(*json_grammar, at_const, forced_const, 64);
+  assert(!forced_tokens.empty());
+  std::string decoded;
+  auto state = at_const;
+  for (const auto tok : forced_tokens) {
+    assert(!pieces[tok].control);
+    decoded += pieces[tok].text;
+    state = vocab.Accept(*json_grammar, state, tok);
+  }
+  assert(decoded == forced_const);
+  state = vocab.Accept(*json_grammar, state, 11);  // "}"
+  assert(json_grammar->Complete(state));
+  assert(vocab.Allows(*json_grammar, state, kStop));
+
+  // 2. WithReasoning + JSON schema: control tokens open and close reasoning,
+  // then are masked out once inside the JSON response.
+  const auto reasoning_grammar =
+      JsonConstraint::WithReasoning(json_grammar, "</think>", "<think>");
+  auto rstate = reasoning_grammar->Start();
+  assert(vocab.Allows(*reasoning_grammar, rstate, kThinkOpen));
+  assert(vocab.Allowed(*reasoning_grammar, rstate)[kThinkOpen] == 1);
+  rstate = vocab.Accept(*reasoning_grammar, rstate, kThinkOpen);
+  rstate = vocab.Accept(*reasoning_grammar, rstate, 20);  // "ok"
+  assert(vocab.Allows(*reasoning_grammar, rstate, kThinkClose));
+  assert(vocab.Allowed(*reasoning_grammar, rstate)[kThinkClose] == 1);
+  rstate = vocab.Accept(*reasoning_grammar, rstate, kThinkClose);
+  rstate = advance_bytes(*reasoning_grammar, rstate, R"({"text":")");
+  assert(vocab.Allowed(*reasoning_grammar, rstate)[kThinkClose] == 0);
+  assert(!vocab.Allows(*reasoning_grammar, rstate, kThinkClose));
+  assert(vocab.Allowed(*reasoning_grammar, rstate)[kLt] == 1);
+
+  // 3. WithTools (Qwen): `<tool_call>` and `</tool_call>` control tokens are
+  // admitted in tool framing (and preferred by TokenizeForcedPrefix), while
+  // masked out inside tool-argument data.
+  const auto arg_schema = parse(R"({
+    "type": "object",
+    "properties": {
+      "text": {"type": "string", "const": "</think></tool_call>"}
+    },
+    "required": ["text"],
+    "additionalProperties": false
+  })");
+  const auto arg_grammar = JsonConstraint::ToolParameters(
+      arg_schema, true, JsonConstraint::ToolFormat::kQwen);
+  const auto tool_grammar = JsonConstraint::WithTools(
+      nullptr, {{"emit", arg_grammar}}, /*required=*/true, /*parallel=*/false,
+      JsonConstraint::ToolFormat::kQwen);
+  auto tstate = tool_grammar->Start();
+  assert(vocab.Allows(*tool_grammar, tstate, kToolOpen));
+  assert(vocab.Allowed(*tool_grammar, tstate)[kToolOpen] == 1);
+  const auto open_tokens = vocab.TokenizeForcedPrefix(
+      *tool_grammar, tstate, "<tool_call>\n<function=emit>\n", 32);
+  assert(!open_tokens.empty());
+  assert(open_tokens.front() == kToolOpen);
+
+  tstate = advance_bytes(*tool_grammar, tstate,
+                         "<tool_call>\n<function=emit>\n<parameter=text>\n");
+  const auto arg_mask = vocab.Allowed(*tool_grammar, tstate);
+  assert(arg_mask[kThinkClose] == 0);
+  assert(!vocab.Allows(*tool_grammar, tstate, kThinkClose));
+  assert(arg_mask[kToolClose] == 0);
+  assert(!vocab.Allows(*tool_grammar, tstate, kToolClose));
+  assert(arg_mask[kLt] == 1);
+
+  tstate = advance_bytes(*tool_grammar, tstate,
+                         "</think></tool_call>\n</parameter>\n</function>\n");
+  assert(vocab.Allows(*tool_grammar, tstate, kToolClose));
+  assert(vocab.Allowed(*tool_grammar, tstate)[kToolClose] == 1);
+  tstate = vocab.Accept(*tool_grammar, tstate, kToolClose);
+  assert(tool_grammar->Complete(tstate));
+
+  // 4. Literal BPE </think> and <tool_call> mentions in reasoning or prose must
+  // not exit reasoning or hijack into a tool call when the vocabulary has
+  // control tokens for those delimiters.
+  auto accept_bpe = [&](const JsonConstraint& grammar,
+                        JsonConstraint::State cur,
+                        std::initializer_list<std::uint32_t> toks) {
+    for (const auto tok : toks) {
+      assert(!pieces[tok].control);
+      assert(vocab.Allows(grammar, cur, tok));
+      cur = vocab.Accept(grammar, cur, tok);
+    }
+    return cur;
+  };
+  // 4a. Pure JSON + WithReasoning (byte-level close automaton).
+  auto rjson = reasoning_grammar->Start();
+  rjson = vocab.Accept(*reasoning_grammar, rjson, kThinkOpen);
+  // Literal BPE "</think>" stays in reasoning, so "ok" is still allowed (not
+  // rejected by the JSON object grammar) and the real </think> control token
+  // still closes reasoning.
+  rjson = accept_bpe(*reasoning_grammar, rjson, {4, 5, 6, 9});
+  assert(vocab.Allows(*reasoning_grammar, rjson, 20));  // "ok"
+  rjson = vocab.Accept(*reasoning_grammar, rjson, 20);
+  assert(vocab.Allows(*reasoning_grammar, rjson, kThinkClose));
+  rjson = vocab.Accept(*reasoning_grammar, rjson, kThinkClose);
+  assert(
+      !vocab.Allows(*reasoning_grammar, rjson, 20));    // Now in JSON: '{' only
+  assert(vocab.Allows(*reasoning_grammar, rjson, 10));  // '{'
+
+  // 4b. WithReasoning + WithTools (tool_choice=auto, Qwen): reproduces the
+  // literal `</think>` + `<tool_call>\n<function=emit>` thinking mention.
+  const auto auto_tools = JsonConstraint::WithTools(
+      nullptr, {{"emit", arg_grammar}}, /*required=*/false, /*parallel=*/false,
+      JsonConstraint::ToolFormat::kQwen);
+  const auto think_tools =
+      JsonConstraint::WithReasoning(auto_tools, "</think>");
+  auto rt = think_tools->Start();
+  // Literal BPE "</think>" followed by literal BPE
+  // "<tool_call>\n<function=emit>".
+  rt = accept_bpe(*think_tools, rt, {4, 5, 6, 9});
+  rt = accept_bpe(*think_tools, rt, {4, 7, 8, 9, 15, 4, 16, 17, 18, 9, 15});
+  // Must still be in reasoning: real </think> control token is still allowed!
+  assert(vocab.Allows(*think_tools, rt, kThinkClose));
+  assert(vocab.Allowed(*think_tools, rt)[kThinkClose] == 1);
+  rt = vocab.Accept(*think_tools, rt, kThinkClose);
+  // Now in prose: literal BPE "<tool_call>\n" stays in prose (does not force
+  // `<function=emit>`), so arbitrary text "ok" and stop remain allowed.
+  rt = accept_bpe(*think_tools, rt, {4, 7, 8, 9, 15});
+  assert(vocab.Allows(*think_tools, rt, 20));     // "ok"
+  assert(vocab.Allows(*think_tools, rt, kStop));  // prose can still stop
+  // Real <tool_call> control token + "\n" enters the constrained tool call.
+  assert(vocab.Allows(*think_tools, rt, kToolOpen));
+  rt = vocab.Accept(*think_tools, rt, kToolOpen);
+  rt = vocab.Accept(*think_tools, rt, 15);      // "\n"
+  assert(!vocab.Allows(*think_tools, rt, 20));  // Now constrained to <function=
+  assert(vocab.Allows(*think_tools, rt, kLt));  // '<'
+}

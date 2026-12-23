@@ -7,13 +7,45 @@
 #include <utility>
 #include <vector>
 
+#include "src/runtime/constraint/constraint_error.hpp"
 #include "src/runtime/constraint/json_constraint.hpp"
 
 namespace gufo::sampling {
-namespace {
-constexpr std::uint32_t kTerminal = 1U << 31;
-constexpr std::uint32_t kLexeme = 1U << 30;
-}  // namespace
+
+bool JsonConstraint::AllowsControl(const State& state) const {
+  return std::ranges::any_of(state, [](const auto& stack) {
+    return !stack.symbols.empty() && (stack.symbols.back() & kControl) != 0;
+  });
+}
+
+bool ConstraintVocabulary::StrictClose(
+    const JsonConstraint& grammar) const noexcept {
+  if (grammar.reasoning_close_.empty() || control_tokens_.empty())
+    return false;
+  for (const auto token : control_tokens_) {
+    if (pieces_[token].text == grammar.reasoning_close_)
+      return true;
+  }
+  return false;
+}
+
+bool ConstraintVocabulary::StrictTool(
+    const JsonConstraint& grammar) const noexcept {
+  if (control_tokens_.empty())
+    return false;
+  const auto has_prefix = [&](std::string_view marker) {
+    if (marker.empty())
+      return false;
+    for (const auto token : control_tokens_) {
+      const auto& text = pieces_[token].text;
+      if (text.size() >= 2 && marker.starts_with(text))
+        return true;
+    }
+    return false;
+  };
+  return has_prefix(grammar.tool_open_marker_) ||
+         has_prefix(grammar.reasoning_tool_prefix_);
+}
 
 std::string JsonConstraint::ForcedPrefix(const State& state,
                                          std::size_t max_bytes,
@@ -40,14 +72,14 @@ std::string JsonConstraint::ForcedPrefix(const State& state,
       }
       const auto sym = stack.symbols.back();
       if (sym & kLexeme) {
-        if (lexemes_.at(sym & ~kLexeme).get() == ws_lexeme) {
+        if (lexemes_.at(sym & kSymbolMask).get() == ws_lexeme) {
           optional_ws = true;
         } else {
           blocked = true;
           break;
         }
       } else {
-        bytes |= classes_.at(sym & ~kTerminal);
+        bytes |= classes_.at(sym & kSymbolMask);
       }
     }
     if (blocked || bytes.count() != 1) {
@@ -191,9 +223,48 @@ std::vector<std::uint32_t> ConstraintVocabulary::TokenizeForcedPrefix(
   dp[0] = {.count = 0, .id_sum = 0, .prev = 0, .token = kInf};
   std::size_t farthest = 0;
 
+  // Control tokens are excluded from `trie_` so they are never selected inside
+  // JSON or tool-argument data. Track per-byte grammar states when the
+  // vocabulary has control tokens so structural framing (e.g. `<tool_call>`)
+  // still selects its control token over a multi-token BPE spelling.
+  std::vector<JsonConstraint::State> prefix_states;
+  if (!control_tokens_.empty()) {
+    prefix_states.reserve(n);
+    prefix_states.push_back(state);
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+      auto next = grammar.Advance(prefix_states.back(),
+                                  static_cast<unsigned char>(bytes[i]));
+      if (next.empty())
+        break;
+      prefix_states.push_back(std::move(next));
+    }
+  }
+
   for (std::size_t i = 0; i < n; ++i) {
     if (dp[i].count == kInf)
       continue;
+    if (i < prefix_states.size() && grammar.AllowsControl(prefix_states[i])) {
+      for (const auto tok : control_tokens_) {
+        const auto& text = pieces_[tok].text;
+        const std::size_t next_pos = i + text.size();
+        if (next_pos > n || bytes.substr(i, text.size()) != text)
+          continue;
+        if (!Allows(grammar, prefix_states[i], tok))
+          continue;
+        const std::uint32_t cand_count = dp[i].count + 1;
+        const std::uint64_t cand_sum = dp[i].id_sum + tok;
+        if (cand_count < dp[next_pos].count ||
+            (cand_count == dp[next_pos].count &&
+             cand_sum < dp[next_pos].id_sum)) {
+          dp[next_pos] = {.count = cand_count,
+                          .id_sum = cand_sum,
+                          .prev = static_cast<std::uint32_t>(i),
+                          .token = tok};
+          if (next_pos > farthest)
+            farthest = next_pos;
+        }
+      }
+    }
     std::uint32_t node = 0;
     bool saw_letter = false;
     bool saw_punct = false;
